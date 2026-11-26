@@ -1,0 +1,227 @@
+export interface WordRoot {
+  id: number
+  tenantId: number
+  cnName: string
+  enAbbr: string
+  enFull: string
+  status: string
+  updatedAt?: string
+}
+
+export interface TranslationResult {
+  enName: string
+  matchedRoots: WordRoot[]
+  unmatchedSegments: string[]
+}
+
+export interface Classification {
+  id: number
+  tenantId: number
+  parentId: number | null
+  code: string
+  name: string
+  securityLevel: number
+}
+
+export interface CodeSetItemInput {
+  itemCode: string
+  itemLabel: string
+  sortOrder: number
+}
+
+export interface CodeSetSummary {
+  id: number
+  code: string
+  name: string
+  latestVersion: number
+  status: string
+  hasDraft: boolean
+  draftLockVersion: number | null
+}
+
+export interface CodeSetDraftView {
+  codeSetId: number
+  code: string
+  name: string
+  changeSummary: string | null
+  items: CodeSetItemInput[]
+  lockVersion: number
+}
+
+export interface CodeSetVersionSnapshot {
+  id: number
+  codeSetId: number
+  versionNo: number
+  code: string
+  name: string
+  changeSummary: string | null
+  publishedBy: string
+  publishedAt: string
+  items: CodeSetItemInput[]
+}
+
+export interface DataElementSummary {
+  id: number
+  subjectAreaId: number | null
+  code: string
+  cnName: string
+  enName: string
+  latestVersion: number
+  currentClassificationId: number | null
+  status: string
+  hasDraft: boolean
+  draftLockVersion: number | null
+  draftModified: boolean
+}
+
+export interface DataElementDraftView {
+  dataElementId: number
+  code: string
+  subjectAreaId: number | null
+  cnName: string
+  enName: string
+  logicalType: string
+  lengthVal: number | null
+  scaleVal: number | null
+  nullableDefault: boolean
+  defaultValue: string | null
+  codeSetId: number | null
+  codeSetVersion: number | null
+  classificationId: number | null
+  changeSummary: string | null
+  lockVersion: number
+}
+
+export interface DataElementVersionSnapshot {
+  id: number
+  dataElementId: number
+  versionNo: number
+  code: string
+  cnName: string
+  enName: string
+  subjectAreaId: number | null
+  logicalType: string
+  lengthVal: number | null
+  scaleVal: number | null
+  nullableDefault: boolean
+  defaultValue: string | null
+  codeSetId: number | null
+  codeSetVersion: number | null
+  classificationId: number | null
+  changeSummary: string | null
+  publishedBy: string
+  publishedAt: string
+}
+
+export interface ImpactedModelColumn {
+  modelTableId: number
+  tableName: string
+  colName: string
+  pinnedVersion: number
+  latestVersion: number
+  upgradeTier: 'METADATA_LOSSLESS' | 'COMPATIBLE_WIDEN' | 'BREAKING_MANUAL_ONLY'
+  effectiveSecurityLevel: number
+  diffSummary: string
+}
+
+export interface BatchUpgradeResult {
+  upgradedTables: number
+  skippedBreakingTables: string[]
+}
+
+export interface ExcelImportError {
+  rowNo: number
+  identifier: string
+  message: string
+}
+
+export interface ExcelImportResult {
+  totalRows: number
+  createdCount: number
+  updatedCount: number
+  skippedCount: number
+  failedCount: number
+  errors: ExcelImportError[]
+}
+
+import { apiDownload, apiRequest as request, apiUpload } from './http'
+
+export const standardsApi = {
+  // Word Roots
+  listWordRoots: (keyword?: string) =>
+    request<WordRoot[]>(`/api/v1/standards/word-roots${keyword ? `?keyword=${encodeURIComponent(keyword)}` : ''}`),
+  createWordRoot: (payload: { cnName: string; enAbbr: string; enFull: string; status?: string }) =>
+    request<WordRoot>('/api/v1/standards/word-roots', { method: 'POST', body: JSON.stringify(payload) }),
+  translatePhrase: (chinesePhrase: string) =>
+    request<TranslationResult>('/api/v1/standards/word-roots/translate', {
+      method: 'POST',
+      body: JSON.stringify({ chinesePhrase }),
+    }),
+  downloadWordRootTemplate: () =>
+    apiDownload('/api/v1/standards/word-roots/import-template', 'word-roots-import-template.xlsx'),
+  importWordRoots: (file: File, conflictStrategy: 'SKIP' | 'OVERWRITE' = 'SKIP') => {
+    const fd = new FormData()
+    fd.append('file', file)
+    return apiUpload<ExcelImportResult>(
+      `/api/v1/standards/word-roots/import?conflictStrategy=${encodeURIComponent(conflictStrategy)}`,
+      fd
+    )
+  },
+
+  // Classifications
+  listClassifications: () => request<Classification[]>('/api/v1/standards/classifications'),
+  createClassification: (payload: { parentId?: number | null; code: string; name: string; securityLevel: number }) =>
+    request<Classification>('/api/v1/standards/classifications', { method: 'POST', body: JSON.stringify(payload) }),
+
+  // Code Sets
+  listCodeSets: () => request<CodeSetSummary[]>('/api/v1/standards/code-sets'),
+  createCodeSet: (payload: { code: string; name: string; items: CodeSetItemInput[]; changeSummary?: string }) =>
+    request<CodeSetDraftView>('/api/v1/standards/code-sets', { method: 'POST', body: JSON.stringify(payload) }),
+  getCodeSetDraft: (id: number) => request<CodeSetDraftView>(`/api/v1/standards/code-sets/${id}/draft`),
+  saveCodeSetDraft: (id: number, payload: { name: string; items: CodeSetItemInput[]; changeSummary?: string; lockVersion: number }) =>
+    request<CodeSetDraftView>(`/api/v1/standards/code-sets/${id}/draft`, { method: 'PUT', body: JSON.stringify(payload) }),
+  publishCodeSet: (id: number) =>
+    request<CodeSetVersionSnapshot>(`/api/v1/standards/code-sets/${id}/publish`, { method: 'POST' }),
+  listCodeSetVersions: (id: number) =>
+    request<CodeSetVersionSnapshot[]>(`/api/v1/standards/code-sets/${id}/versions`),
+  downloadCodeSetTemplate: () =>
+    apiDownload('/api/v1/standards/code-sets/import-template', 'code-sets-import-template.xlsx'),
+  importCodeSets: (file: File, conflictStrategy: 'SKIP' | 'OVERWRITE' = 'SKIP', autoPublish = false) => {
+    const fd = new FormData()
+    fd.append('file', file)
+    return apiUpload<ExcelImportResult>(
+      `/api/v1/standards/code-sets/import?conflictStrategy=${encodeURIComponent(conflictStrategy)}&autoPublish=${autoPublish}`,
+      fd
+    )
+  },
+
+  // Data Elements
+  listDataElements: (keyword?: string) =>
+    request<DataElementSummary[]>(`/api/v1/standards/data-elements${keyword ? `?keyword=${encodeURIComponent(keyword)}` : ''}`),
+  createDataElement: (payload: Record<string, unknown>) =>
+    request<DataElementDraftView>('/api/v1/standards/data-elements', { method: 'POST', body: JSON.stringify(payload) }),
+  getDataElementDraft: (id: number) => request<DataElementDraftView>(`/api/v1/standards/data-elements/${id}/draft`),
+  saveDataElementDraft: (id: number, payload: Record<string, unknown>) =>
+    request<DataElementDraftView>(`/api/v1/standards/data-elements/${id}/draft`, { method: 'PUT', body: JSON.stringify(payload) }),
+  publishDataElement: (id: number) =>
+    request<DataElementVersionSnapshot>(`/api/v1/standards/data-elements/${id}/publish`, { method: 'POST' }),
+  listDataElementVersions: (id: number) =>
+    request<DataElementVersionSnapshot[]>(`/api/v1/standards/data-elements/${id}/versions`),
+  analyzeDataElementImpact: (id: number) =>
+    request<ImpactedModelColumn[]>(`/api/v1/standards/data-elements/${id}/impact`),
+  batchUpgradeDataElement: (id: number, modelTableIds: number[]) =>
+    request<BatchUpgradeResult>(`/api/v1/standards/data-elements/${id}/batch-upgrade`, {
+      method: 'POST',
+      body: JSON.stringify({ modelTableIds }),
+    }),
+  downloadDataElementTemplate: () =>
+    apiDownload('/api/v1/standards/data-elements/import-template', 'data-elements-import-template.xlsx'),
+  importDataElements: (file: File, conflictStrategy: 'SKIP' | 'OVERWRITE' = 'SKIP', autoPublish = false) => {
+    const fd = new FormData()
+    fd.append('file', file)
+    return apiUpload<ExcelImportResult>(
+      `/api/v1/standards/data-elements/import?conflictStrategy=${encodeURIComponent(conflictStrategy)}&autoPublish=${autoPublish}`,
+      fd
+    )
+  },
+}

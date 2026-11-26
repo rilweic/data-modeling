@@ -1,0 +1,38 @@
+services:
+  mysql-meta:
+    image: mysql:8.0.36
+    container_name: dm-mysql-meta
+    environment:
+      MYSQL_ROOT_PASSWORD: root_dev_password
+      MYSQL_DATABASE: data_modeling_meta
+      MYSQL_USER: dm_app
+      MYSQL_PASSWORD: dm_app_password
+    ports:
+      - "3307:3306"
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_0900_ai_ci
+      - --default-authentication-plugin=mysql_native_password
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-uroot", "-proot_dev_password"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  mysql-target-dev:
+    image: mysql:8.0.36
+    container_name: dm-mysql-target-dev
+    environment:
+      MYSQL_ROOT_PASSWORD: target_root_password
+      MYSQL_DATABASE: dw_dev
+    ports:
+      - "3308:3306"
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_0900_ai_ci
+      - --default-authentication-plugin=mysql_native_password
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-uroot", "-ptarget_root_password"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
