@@ -32,34 +32,40 @@ public class EnvironmentController {
     public record UpdateEnvironmentReq(String envName, Integer sortOrder, @NotBlank String controlMode, String description) {}
 
     @GetMapping("/environments")
-    public List<EnvironmentView> listEnvironments(HttpServletRequest req, @RequestParam(defaultValue = "1") long workspaceId) {
-        return envService.listEnvironments(RequestContext.from(req).tenantId(), workspaceId);
+    public List<EnvironmentView> listEnvironments(HttpServletRequest req, @RequestParam(required = false) Long workspaceId) {
+        RequestContext ctx = RequestContext.from(req);
+        RoleGuard.requireMatchingWorkspace(ctx, workspaceId);
+        return envService.listEnvironments(ctx.tenantId(), ctx.workspaceId());
     }
 
     @PostMapping("/environments")
     public EnvironmentView createEnvironment(HttpServletRequest req,
-                                             @RequestParam(defaultValue = "1") long workspaceId,
+                                             @RequestParam(required = false) Long workspaceId,
                                              @Valid @RequestBody CreateEnvironmentReq body) {
         RequestContext ctx = RequestContext.from(req);
         RoleGuard.requireAny(ctx, RoleGuard.TENANT_ADMIN, RoleGuard.WORKSPACE_ADMIN);
-        return envService.createEnvironment(ctx, workspaceId, body.envCode(), body.envName(),
+        RoleGuard.requireMatchingWorkspace(ctx, workspaceId);
+        return envService.createEnvironment(ctx, ctx.workspaceId(), body.envCode(), body.envName(),
                 body.sortOrder() != null ? body.sortOrder() : 10, body.controlMode(), body.description());
     }
 
     @PutMapping("/environments/{id}")
     public EnvironmentView updateEnvironment(HttpServletRequest req,
-                                             @RequestParam(defaultValue = "1") long workspaceId,
+                                             @RequestParam(required = false) Long workspaceId,
                                              @PathVariable long id,
                                              @Valid @RequestBody UpdateEnvironmentReq body) {
         RequestContext ctx = RequestContext.from(req);
         RoleGuard.requireAny(ctx, RoleGuard.TENANT_ADMIN, RoleGuard.WORKSPACE_ADMIN);
-        return envService.updateEnvironment(ctx, workspaceId, id, body.envName(),
+        RoleGuard.requireMatchingWorkspace(ctx, workspaceId);
+        return envService.updateEnvironment(ctx, ctx.workspaceId(), id, body.envName(),
                 body.sortOrder() != null ? body.sortOrder() : 10, body.controlMode(), body.description());
     }
 
     @GetMapping("/datasources")
-    public List<DatasourceView> listDatasources(HttpServletRequest req, @RequestParam(defaultValue = "1") long workspaceId) {
-        return envService.listDatasources(RequestContext.from(req).tenantId(), workspaceId);
+    public List<DatasourceView> listDatasources(HttpServletRequest req, @RequestParam(required = false) Long workspaceId) {
+        RequestContext ctx = RequestContext.from(req);
+        RoleGuard.requireMatchingWorkspace(ctx, workspaceId);
+        return envService.listDatasources(ctx.tenantId(), ctx.workspaceId());
     }
 
     @PostMapping("/datasources/test")
@@ -70,26 +76,30 @@ public class EnvironmentController {
 
     @PostMapping("/datasources")
     public DatasourceView createDatasource(HttpServletRequest req,
-                                           @RequestParam(defaultValue = "1") long workspaceId,
+                                           @RequestParam(required = false) Long workspaceId,
                                            @Valid @RequestBody CreateDatasourceReq body) {
         RequestContext ctx = RequestContext.from(req);
         RoleGuard.requireAny(ctx, RoleGuard.TENANT_ADMIN, RoleGuard.WORKSPACE_ADMIN);
-        return envService.createMysqlDatasource(ctx, workspaceId,
+        RoleGuard.requireMatchingWorkspace(ctx, workspaceId);
+        return envService.createMysqlDatasource(ctx, ctx.workspaceId(),
                 body.name(), body.host(), body.port(), body.username(), body.password());
     }
 
     @GetMapping("/db-mappings")
-    public List<DbMappingView> listDbMappings(HttpServletRequest req, @RequestParam(defaultValue = "1") long workspaceId) {
-        return envService.listDbMappings(RequestContext.from(req).tenantId(), workspaceId);
+    public List<DbMappingView> listDbMappings(HttpServletRequest req, @RequestParam(required = false) Long workspaceId) {
+        RequestContext ctx = RequestContext.from(req);
+        RoleGuard.requireMatchingWorkspace(ctx, workspaceId);
+        return envService.listDbMappings(ctx.tenantId(), ctx.workspaceId());
     }
 
     @PutMapping("/db-mappings")
     public DbMappingView upsertDbMapping(HttpServletRequest req,
-                                         @RequestParam(defaultValue = "1") long workspaceId,
+                                         @RequestParam(required = false) Long workspaceId,
                                          @Valid @RequestBody UpsertMappingReq body) {
         RequestContext ctx = RequestContext.from(req);
         RoleGuard.requireAny(ctx, RoleGuard.TENANT_ADMIN, RoleGuard.WORKSPACE_ADMIN);
-        return envService.upsertDbMapping(ctx, workspaceId,
+        RoleGuard.requireMatchingWorkspace(ctx, workspaceId);
+        return envService.upsertDbMapping(ctx, ctx.workspaceId(),
                 body.environmentId(), "MYSQL", body.logicalDbName(), body.datasourceId(), body.physicalSchema());
     }
 }

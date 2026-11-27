@@ -96,15 +96,18 @@ public class ModelingController {
     public record UpdateLayerReq(@NotBlank String name, @NotBlank String enforcementLevel, String namingTemplate, boolean requireWordRoot) {}
 
     @GetMapping("/layers")
-    public List<LayerView> listLayers(HttpServletRequest req, @RequestParam(defaultValue = "1") long workspaceId) {
-        return modelingService.listLayers(RequestContext.from(req).tenantId(), workspaceId);
+    public List<LayerView> listLayers(HttpServletRequest req, @RequestParam(required = false) Long workspaceId) {
+        RequestContext ctx = RequestContext.from(req);
+        RoleGuard.requireMatchingWorkspace(ctx, workspaceId);
+        return modelingService.listLayers(ctx.tenantId(), ctx.workspaceId());
     }
 
     @PostMapping("/layers")
-    public LayerView createLayer(HttpServletRequest req, @RequestParam(defaultValue = "1") long workspaceId, @Valid @RequestBody CreateLayerReq body) {
+    public LayerView createLayer(HttpServletRequest req, @RequestParam(required = false) Long workspaceId, @Valid @RequestBody CreateLayerReq body) {
         RequestContext ctx = RequestContext.from(req);
         RoleGuard.requireAny(ctx, RoleGuard.TENANT_ADMIN, RoleGuard.WORKSPACE_ADMIN);
-        return modelingService.createLayer(ctx, workspaceId, body.code(), body.name(), body.enforcementLevel(), body.namingTemplate(), body.requireWordRoot());
+        RoleGuard.requireMatchingWorkspace(ctx, workspaceId);
+        return modelingService.createLayer(ctx, ctx.workspaceId(), body.code(), body.name(), body.enforcementLevel(), body.namingTemplate(), body.requireWordRoot());
     }
 
     @PutMapping("/layers/{id}")
@@ -115,22 +118,26 @@ public class ModelingController {
     }
 
     @GetMapping("/subject-areas")
-    public List<SubjectAreaView> listSubjectAreas(HttpServletRequest req, @RequestParam(defaultValue = "1") long workspaceId) {
-        return modelingService.listSubjectAreas(RequestContext.from(req).tenantId(), workspaceId);
+    public List<SubjectAreaView> listSubjectAreas(HttpServletRequest req, @RequestParam(required = false) Long workspaceId) {
+        RequestContext ctx = RequestContext.from(req);
+        RoleGuard.requireMatchingWorkspace(ctx, workspaceId);
+        return modelingService.listSubjectAreas(ctx.tenantId(), ctx.workspaceId());
     }
 
     @PostMapping("/subject-areas")
-    public SubjectAreaView createSubjectArea(HttpServletRequest req, @RequestParam(defaultValue = "1") long workspaceId, @Valid @RequestBody CreateSubjectAreaReq body) {
+    public SubjectAreaView createSubjectArea(HttpServletRequest req, @RequestParam(required = false) Long workspaceId, @Valid @RequestBody CreateSubjectAreaReq body) {
         RequestContext ctx = RequestContext.from(req);
         RoleGuard.requireAny(ctx, RoleGuard.TENANT_ADMIN, RoleGuard.WORKSPACE_ADMIN);
-        return modelingService.createSubjectArea(ctx, workspaceId, body.parentId(), body.code(), body.name(), body.ownerId());
+        RoleGuard.requireMatchingWorkspace(ctx, workspaceId);
+        return modelingService.createSubjectArea(ctx, ctx.workspaceId(), body.parentId(), body.code(), body.name(), body.ownerId());
     }
 
     @PutMapping("/subject-areas/{id}")
-    public SubjectAreaView updateSubjectArea(HttpServletRequest req, @RequestParam(defaultValue = "1") long workspaceId, @PathVariable long id, @Valid @RequestBody UpdateSubjectAreaReq body) {
+    public SubjectAreaView updateSubjectArea(HttpServletRequest req, @RequestParam(required = false) Long workspaceId, @PathVariable long id, @Valid @RequestBody UpdateSubjectAreaReq body) {
         RequestContext ctx = RequestContext.from(req);
         RoleGuard.requireAny(ctx, RoleGuard.TENANT_ADMIN, RoleGuard.WORKSPACE_ADMIN);
-        return modelingService.updateSubjectArea(ctx, workspaceId, id, body.parentId(), body.name(), body.ownerId());
+        RoleGuard.requireMatchingWorkspace(ctx, workspaceId);
+        return modelingService.updateSubjectArea(ctx, ctx.workspaceId(), id, body.parentId(), body.name(), body.ownerId());
     }
 
     @DeleteMapping("/subject-areas/{id}")
@@ -141,17 +148,20 @@ public class ModelingController {
     }
 
     @GetMapping("/tables")
-    public List<ModelTableSummary> listTables(HttpServletRequest req, @RequestParam(defaultValue = "1") long workspaceId) {
-        return modelingService.listModelTables(RequestContext.from(req).tenantId(), workspaceId);
+    public List<ModelTableSummary> listTables(HttpServletRequest req, @RequestParam(required = false) Long workspaceId) {
+        RequestContext ctx = RequestContext.from(req);
+        RoleGuard.requireMatchingWorkspace(ctx, workspaceId);
+        return modelingService.listModelTables(ctx.tenantId(), ctx.workspaceId());
     }
 
     @PostMapping("/tables")
     public ModelDraftView createTable(HttpServletRequest req,
-                                      @RequestParam(defaultValue = "1") long workspaceId,
+                                      @RequestParam(required = false) Long workspaceId,
                                       @Valid @RequestBody CreateModelReq body) {
         RequestContext ctx = RequestContext.from(req);
         RoleGuard.requireAny(ctx, RoleGuard.TENANT_ADMIN, RoleGuard.WORKSPACE_ADMIN, RoleGuard.DW_DEVELOPER);
-        return modelingService.createModelTable(ctx, workspaceId,
+        RoleGuard.requireMatchingWorkspace(ctx, workspaceId);
+        return modelingService.createModelTable(ctx, ctx.workspaceId(),
                 body.subjectAreaId(), body.layerId(), body.logicalDbName(), body.tableName(), body.cnName(),
                 body.tableType(), body.bizDescription(), body.dbComment(), body.columns(),
                 body.indexes() == null ? List.of() : body.indexes());
@@ -159,7 +169,8 @@ public class ModelingController {
 
     @GetMapping("/tables/{id}/draft")
     public ModelDraftView getDraft(HttpServletRequest req, @PathVariable long id) {
-        return modelingService.getDraft(RequestContext.from(req).tenantId(), id);
+        RequestContext ctx = RequestContext.from(req);
+        return modelingService.getDraft(ctx.tenantId(), ctx.workspaceId(), id);
     }
 
     @PutMapping("/tables/{id}/draft")
@@ -181,23 +192,26 @@ public class ModelingController {
 
     @GetMapping("/tables/{id}/versions")
     public List<ModelVersionSnapshot> listVersions(HttpServletRequest req, @PathVariable long id) {
-        return modelingService.listVersions(RequestContext.from(req).tenantId(), id);
+        RequestContext ctx = RequestContext.from(req);
+        return modelingService.listVersions(ctx.tenantId(), ctx.workspaceId(), id);
     }
 
     @GetMapping("/tables/{id}/ddl")
     public DdlPreviewView previewDdl(HttpServletRequest req,
                                      @PathVariable long id,
                                      @RequestParam(required = false) Integer versionNo) {
-        return modelingService.previewCreateDdl(RequestContext.from(req).tenantId(), id, versionNo);
+        RequestContext ctx = RequestContext.from(req);
+        return modelingService.previewCreateDdl(ctx.tenantId(), ctx.workspaceId(), id, versionNo);
     }
 
     @GetMapping("/tables/import-template")
     public ResponseEntity<byte[]> downloadModelTemplate(
             HttpServletRequest req,
-            @RequestParam(defaultValue = "1") long workspaceId
+            @RequestParam(required = false) Long workspaceId
     ) {
-        long tenantId = RequestContext.from(req).tenantId();
-        byte[] bytes = modelExcelImportService.generateModelTemplate(tenantId, workspaceId);
+        RequestContext ctx = RequestContext.from(req);
+        RoleGuard.requireMatchingWorkspace(ctx, workspaceId);
+        byte[] bytes = modelExcelImportService.generateModelTemplate(ctx.tenantId(), ctx.workspaceId());
         HttpHeaders headers = new HttpHeaders();
         headers.setContentType(XLSX_MEDIA_TYPE);
         headers.setContentDisposition(ContentDisposition.attachment()
@@ -209,7 +223,7 @@ public class ModelingController {
     @PostMapping(value = "/tables/import", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
     public ExcelImportResult importModels(
             HttpServletRequest req,
-            @RequestParam(defaultValue = "1") long workspaceId,
+            @RequestParam(required = false) Long workspaceId,
             @RequestPart("file") MultipartFile file,
             @RequestParam(defaultValue = "SKIP") String conflictStrategy,
             @RequestParam(defaultValue = "false") boolean autoPublish,
@@ -217,6 +231,7 @@ public class ModelingController {
     ) {
         RequestContext ctx = RequestContext.from(req);
         RoleGuard.requireAny(ctx, RoleGuard.TENANT_ADMIN, RoleGuard.WORKSPACE_ADMIN, RoleGuard.DW_DEVELOPER);
+        RoleGuard.requireMatchingWorkspace(ctx, workspaceId);
         if (file == null || file.isEmpty()) {
             throw new DomainException(HttpStatus.BAD_REQUEST, "请先选择要上传的 Excel 文件");
         }
@@ -229,7 +244,7 @@ public class ModelingController {
         }
         try {
             return modelExcelImportService.importModels(
-                    ctx, workspaceId, file.getInputStream(), conflictStrategy, autoPublish, defaultSubjectAreaId);
+                    ctx, ctx.workspaceId(), file.getInputStream(), conflictStrategy, autoPublish, defaultSubjectAreaId);
         } catch (IOException e) {
             throw new DomainException(HttpStatus.BAD_REQUEST, "读取上传文件失败: " + e.getMessage());
         }
@@ -241,32 +256,36 @@ public class ModelingController {
                                                       @RequestParam String physicalSchema) {
         RequestContext ctx = RequestContext.from(req);
         RoleGuard.requireAny(ctx, RoleGuard.TENANT_ADMIN, RoleGuard.WORKSPACE_ADMIN, RoleGuard.DW_DEVELOPER);
-        return reverseAndRelationService.listCandidateTables(ctx.tenantId(), datasourceId, physicalSchema);
+        return reverseAndRelationService.listCandidateTables(ctx.tenantId(), ctx.workspaceId(), datasourceId, physicalSchema);
     }
 
     @PostMapping("/reverse/ingest")
     public ReverseIngestResult reverseIngest(HttpServletRequest req,
-                                             @RequestParam(defaultValue = "1") long workspaceId,
+                                             @RequestParam(required = false) Long workspaceId,
                                              @Valid @RequestBody ReverseIngestReq body) {
         RequestContext ctx = RequestContext.from(req);
         RoleGuard.requireAny(ctx, RoleGuard.TENANT_ADMIN, RoleGuard.WORKSPACE_ADMIN, RoleGuard.DW_DEVELOPER);
-        return reverseAndRelationService.reverseIngestTable(ctx, workspaceId,
+        RoleGuard.requireMatchingWorkspace(ctx, workspaceId);
+        return reverseAndRelationService.reverseIngestTable(ctx, ctx.workspaceId(),
                 body.datasourceId(), body.environmentId(), body.physicalSchema(), body.tableName(),
                 body.layerId(), body.subjectAreaId(), body.logicalDbName());
     }
 
     @GetMapping("/relations")
-    public List<TableRelationView> listRelations(HttpServletRequest req, @RequestParam(defaultValue = "1") long workspaceId) {
-        return reverseAndRelationService.listRelations(RequestContext.from(req).tenantId(), workspaceId);
+    public List<TableRelationView> listRelations(HttpServletRequest req, @RequestParam(required = false) Long workspaceId) {
+        RequestContext ctx = RequestContext.from(req);
+        RoleGuard.requireMatchingWorkspace(ctx, workspaceId);
+        return reverseAndRelationService.listRelations(ctx.tenantId(), ctx.workspaceId());
     }
 
     @PostMapping("/relations")
     public TableRelationView createRelation(HttpServletRequest req,
-                                            @RequestParam(defaultValue = "1") long workspaceId,
+                                            @RequestParam(required = false) Long workspaceId,
                                             @Valid @RequestBody CreateRelationReq body) {
         RequestContext ctx = RequestContext.from(req);
         RoleGuard.requireAny(ctx, RoleGuard.TENANT_ADMIN, RoleGuard.WORKSPACE_ADMIN, RoleGuard.DW_DEVELOPER);
-        return reverseAndRelationService.createRelation(ctx, workspaceId,
+        RoleGuard.requireMatchingWorkspace(ctx, workspaceId);
+        return reverseAndRelationService.createRelation(ctx, ctx.workspaceId(),
                 body.sourceTableId(), body.sourceColName(), body.targetTableId(), body.targetColName(), body.relationType());
     }
 
@@ -274,6 +293,6 @@ public class ModelingController {
     public void deleteRelation(HttpServletRequest req, @PathVariable long id) {
         RequestContext ctx = RequestContext.from(req);
         RoleGuard.requireAny(ctx, RoleGuard.TENANT_ADMIN, RoleGuard.WORKSPACE_ADMIN, RoleGuard.DW_DEVELOPER);
-        reverseAndRelationService.deleteRelation(ctx.tenantId(), id);
+        reverseAndRelationService.deleteRelation(ctx.tenantId(), ctx.workspaceId(), id);
     }
 }

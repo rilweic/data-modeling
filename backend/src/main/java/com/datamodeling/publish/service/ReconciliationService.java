@@ -60,7 +60,7 @@ public class ReconciliationService {
 
     @Transactional
     public ReconcileSummary reconcileFromLive(RequestContext ctx, long workspaceId, long modelTableId, long environmentId) {
-        ModelDraftView draft = modelingService.getDraft(ctx.tenantId(), modelTableId);
+        ModelDraftView draft = modelingService.getDraft(ctx.tenantId(), workspaceId, modelTableId);
         DbMappingView mapping = envService.listDbMappings(ctx.tenantId(), workspaceId).stream()
                 .filter(m -> m.environmentId() == environmentId && m.logicalDbName().equals(draft.logicalDbName()))
                 .findFirst()

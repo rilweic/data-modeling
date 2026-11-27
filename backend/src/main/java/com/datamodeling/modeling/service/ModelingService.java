@@ -10,6 +10,7 @@ import com.datamodeling.engine.spi.CanonicalTableSchema;
 import com.datamodeling.engine.spi.CanonicalTableSchema.CanonicalColumn;
 import com.datamodeling.engine.spi.CanonicalTableSchema.CanonicalIndex;
 import com.datamodeling.engine.spi.CanonicalTableSchema.IndexColumn;
+import com.datamodeling.iam.service.WorkspaceCreatedEvent;
 import com.datamodeling.modeling.mapper.MdlColumnDraftMapper;
 import com.datamodeling.modeling.mapper.MdlColumnVersionMapper;
 import com.datamodeling.modeling.mapper.MdlIndexDraftMapper;
@@ -37,6 +38,7 @@ import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.context.event.EventListener;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -291,11 +293,26 @@ public class ModelingService {
         return listSubjectAreas(ctx.tenantId(), workspaceId).stream().filter(s -> s.id() == id).findFirst().orElseThrow();
     }
 
+    @EventListener
+    public void onWorkspaceCreated(WorkspaceCreatedEvent event) {
+        long tenantId = event.tenantId();
+        long workspaceId = event.workspaceId();
+        String actorId = event.actorId();
+        RequestContext wsCtx = new RequestContext(tenantId, workspaceId, actorId, RoleGuard.TENANT_ADMIN);
+        createLayer(wsCtx, workspaceId, "ODS", "贴源层", "WARN", "ods_{biz}", false);
+        createLayer(wsCtx, workspaceId, "DWD", "明细事实层", "STRICT", "dwd_{subject}_{biz}", true);
+        createLayer(wsCtx, workspaceId, "DIM", "公共维度层", "STRICT", "dim_{subject}_{biz}", true);
+        createLayer(wsCtx, workspaceId, "DWS", "轻度汇总层", "STRICT", "dws_{subject}_{biz}", true);
+        createLayer(wsCtx, workspaceId, "ADS", "应用数据层", "WARN", "ads_{biz}", false);
+        createSubjectArea(wsCtx, workspaceId, null, "biz", "核心业务域", actorId);
+    }
+
     @Transactional
     public void deleteSubjectArea(RequestContext ctx, long id) {
+        long wsId = ctx.workspaceId();
         Long exists = subjectAreaMapper.selectCount(Wrappers.<MdlSubjectAreaEntity>lambdaQuery()
                 .eq(MdlSubjectAreaEntity::getTenantId, ctx.tenantId())
-                .eq(MdlSubjectAreaEntity::getWorkspaceId, RoleGuard.DEFAULT_WORKSPACE_ID)
+                .eq(MdlSubjectAreaEntity::getWorkspaceId, wsId)
                 .eq(MdlSubjectAreaEntity::getId, id));
         if (exists == null || exists == 0L) {
             throw new DomainException(HttpStatus.NOT_FOUND, "主题域不存在或不属于当前工作空间: " + id);
@@ -314,9 +331,9 @@ public class ModelingService {
         }
         subjectAreaMapper.delete(Wrappers.<MdlSubjectAreaEntity>lambdaQuery()
                 .eq(MdlSubjectAreaEntity::getTenantId, ctx.tenantId())
-                .eq(MdlSubjectAreaEntity::getWorkspaceId, RoleGuard.DEFAULT_WORKSPACE_ID)
+                .eq(MdlSubjectAreaEntity::getWorkspaceId, wsId)
                 .eq(MdlSubjectAreaEntity::getId, id));
-        auditWriter.recordAudit(ctx.tenantId(), RoleGuard.DEFAULT_WORKSPACE_ID, ctx.actorId(), "DELETE_SUBJECT_AREA", "SUBJECT_AREA", String.valueOf(id), null, "DELETED", null);
+        auditWriter.recordAudit(ctx.tenantId(), wsId, ctx.actorId(), "DELETE_SUBJECT_AREA", "SUBJECT_AREA", String.valueOf(id), null, "DELETED", null);
     }
 
     @Transactional
@@ -342,6 +359,7 @@ public class ModelingService {
     @Transactional
     public LayerView updateLayer(RequestContext ctx, long id, String name, String enforcementLevel,
                                  String namingTemplate, boolean requireWordRoot) {
+        long wsId = ctx.workspaceId();
         int updated = layerMapper.update(null, Wrappers.<MdlLayerEntity>lambdaUpdate()
                 .set(MdlLayerEntity::getName, name.trim())
                 .set(MdlLayerEntity::getEnforcementLevel, enforcementLevel.trim().toUpperCase(Locale.ROOT))
@@ -349,12 +367,12 @@ public class ModelingService {
                 .set(MdlLayerEntity::getRequireWordRoot, requireWordRoot)
                 .set(MdlLayerEntity::getUpdatedBy, ctx.actorId())
                 .eq(MdlLayerEntity::getTenantId, ctx.tenantId())
-                .eq(MdlLayerEntity::getWorkspaceId, RoleGuard.DEFAULT_WORKSPACE_ID)
+                .eq(MdlLayerEntity::getWorkspaceId, wsId)
                 .eq(MdlLayerEntity::getId, id));
         if (updated == 0) {
             throw new DomainException(HttpStatus.NOT_FOUND, "数仓分层不存在或不属于当前工作空间: " + id);
         }
-        auditWriter.recordAudit(ctx.tenantId(), RoleGuard.DEFAULT_WORKSPACE_ID, ctx.actorId(), "UPDATE_LAYER", "LAYER", String.valueOf(id), null, name.trim() + " / " + enforcementLevel, null);
+        auditWriter.recordAudit(ctx.tenantId(), wsId, ctx.actorId(), "UPDATE_LAYER", "LAYER", String.valueOf(id), null, name.trim() + " / " + enforcementLevel, null);
         return getLayer(ctx.tenantId(), id);
     }
 
@@ -624,11 +642,15 @@ public class ModelingService {
 
         replaceDraftColumns(ctx.tenantId(), tableId, columns);
         replaceDraftIndexes(ctx.tenantId(), tableId, safeIndexes);
-        return getDraft(ctx.tenantId(), tableId);
+        return getDraft(ctx.tenantId(), workspaceId, tableId);
     }
 
     public ModelDraftView getDraft(long tenantId, long modelTableId) {
-        ModelDraftJoinRow r = tableDraftMapper.selectDraftWithTable(tenantId, RoleGuard.DEFAULT_WORKSPACE_ID, modelTableId);
+        return getDraft(tenantId, RoleGuard.DEFAULT_WORKSPACE_ID, modelTableId);
+    }
+
+    public ModelDraftView getDraft(long tenantId, long workspaceId, long modelTableId) {
+        ModelDraftJoinRow r = tableDraftMapper.selectDraftWithTable(tenantId, workspaceId, modelTableId);
         if (r == null) {
             throw new DomainException(HttpStatus.NOT_FOUND, "Model table draft not found: " + modelTableId);
         }
@@ -654,7 +676,7 @@ public class ModelingService {
     public ModelDraftView saveDraft(RequestContext ctx, long modelTableId, Long subjectAreaId, long layerId,
                                     String tableName, String cnName, String tableType, String bizDescription,
                                     String dbComment, int expectedLockVersion, List<ModelColumnInput> columns) {
-        ModelDraftView existing = getDraft(ctx.tenantId(), modelTableId);
+        ModelDraftView existing = getDraft(ctx.tenantId(), ctx.workspaceId(), modelTableId);
         return saveDraft(ctx, modelTableId, subjectAreaId, layerId, tableName, cnName, tableType, bizDescription,
                 dbComment, expectedLockVersion, columns, existing.indexes());
     }
@@ -665,7 +687,7 @@ public class ModelingService {
                                     String dbComment, int expectedLockVersion, List<ModelColumnInput> columns,
                                     List<ModelIndexInput> indexes) {
         // Ensure target table belongs to the active workspace before updating draft
-        getDraft(ctx.tenantId(), modelTableId);
+        getDraft(ctx.tenantId(), ctx.workspaceId(), modelTableId);
         LayerView layer = getLayer(ctx.tenantId(), layerId);
         validateColumnsAgainstStandards(ctx.tenantId(), layer, columns);
         List<ModelIndexInput> safeIndexes = validateAndNormalizeIndexes(columns, indexes);
@@ -678,7 +700,7 @@ public class ModelingService {
         }
         replaceDraftColumns(ctx.tenantId(), modelTableId, columns);
         replaceDraftIndexes(ctx.tenantId(), modelTableId, safeIndexes);
-        return getDraft(ctx.tenantId(), modelTableId);
+        return getDraft(ctx.tenantId(), ctx.workspaceId(), modelTableId);
     }
 
     @Transactional
@@ -693,7 +715,7 @@ public class ModelingService {
 
     private ModelVersionSnapshot publishVersionInternal(RequestContext ctx, long modelTableId, boolean requireMetadataOnly) {
         RoleGuard.requireAny(ctx, RoleGuard.TENANT_ADMIN, RoleGuard.WORKSPACE_ADMIN, RoleGuard.DW_DEVELOPER);
-        ModelDraftView draft = getDraft(ctx.tenantId(), modelTableId);
+        ModelDraftView draft = getDraft(ctx.tenantId(), ctx.workspaceId(), modelTableId);
         if (draft.columns().isEmpty()) {
             throw new DomainException(HttpStatus.BAD_REQUEST, "Cannot publish a model table with 0 columns");
         }
@@ -710,7 +732,7 @@ public class ModelingService {
 
         String changeType = "DDL_CHANGE";
         if (prevVer > 0) {
-            ModelVersionSnapshot prev = getVersion(ctx.tenantId(), modelTableId, prevVer);
+            ModelVersionSnapshot prev = getVersion(ctx.tenantId(), ctx.workspaceId(), modelTableId, prevVer);
             if (isDraftEqualToVersion(draft, prev)) {
                 throw new DomainException(HttpStatus.CONFLICT,
                         "当前草稿与最新定版 v" + prevVer + " 完全一致，无任何变更，无需重复定版");
@@ -806,16 +828,20 @@ public class ModelingService {
                 .eq(MdlTableDraftEntity::getTenantId, ctx.tenantId())
                 .eq(MdlTableDraftEntity::getModelTableId, modelTableId));
 
-        ModelVersionSnapshot snapshot = getVersion(ctx.tenantId(), modelTableId, nextVer);
-        auditWriter.recordAudit(ctx.tenantId(), 1L, ctx.actorId(), "PUBLISH_MODEL_VERSION", "MODEL_TABLE",
+        ModelVersionSnapshot snapshot = getVersion(ctx.tenantId(), ctx.workspaceId(), modelTableId, nextVer);
+        auditWriter.recordAudit(ctx.tenantId(), ctx.workspaceId(), ctx.actorId(), "PUBLISH_MODEL_VERSION", "MODEL_TABLE",
                 modelTableId + "@v" + nextVer, null, snapshot, changeType);
         auditWriter.enqueueOutbox(ctx.tenantId(), "MODEL_TABLE", String.valueOf(modelTableId), "MODEL_VERSION_PUBLISHED", snapshot);
         return snapshot;
     }
 
     public List<ModelVersionSnapshot> listVersions(long tenantId, long modelTableId) {
+        return listVersions(tenantId, RoleGuard.DEFAULT_WORKSPACE_ID, modelTableId);
+    }
+
+    public List<ModelVersionSnapshot> listVersions(long tenantId, long workspaceId, long modelTableId) {
         List<MdlTableVersionEntity> versions = tableVersionMapper.listVersionsInWorkspace(
-                tenantId, RoleGuard.DEFAULT_WORKSPACE_ID, modelTableId);
+                tenantId, workspaceId, modelTableId);
         if (versions.isEmpty()) {
             return List.of();
         }
@@ -834,7 +860,11 @@ public class ModelingService {
     }
 
     public ModelVersionSnapshot getVersion(long tenantId, long modelTableId, int versionNo) {
-        return listVersions(tenantId, modelTableId).stream()
+        return getVersion(tenantId, RoleGuard.DEFAULT_WORKSPACE_ID, modelTableId, versionNo);
+    }
+
+    public ModelVersionSnapshot getVersion(long tenantId, long workspaceId, long modelTableId, int versionNo) {
+        return listVersions(tenantId, workspaceId, modelTableId).stream()
                 .filter(v -> v.versionNo() == versionNo)
                 .findFirst()
                 .orElseThrow(() -> new DomainException(HttpStatus.NOT_FOUND, "Model version not found: v" + versionNo));
@@ -843,6 +873,10 @@ public class ModelingService {
     public record DdlPreviewView(String sourceLabel, String ddlSql) {}
 
     public DdlPreviewView previewCreateDdl(long tenantId, long modelTableId, Integer versionNo) {
+        return previewCreateDdl(tenantId, RoleGuard.DEFAULT_WORKSPACE_ID, modelTableId, versionNo);
+    }
+
+    public DdlPreviewView previewCreateDdl(long tenantId, long workspaceId, long modelTableId, Integer versionNo) {
         String logicalDb;
         String tableName;
         String dbComment;
@@ -850,7 +884,7 @@ public class ModelingService {
         List<ModelIndexInput> indexes;
         String label;
         if (versionNo != null && versionNo > 0) {
-            ModelVersionSnapshot ver = getVersion(tenantId, modelTableId, versionNo);
+            ModelVersionSnapshot ver = getVersion(tenantId, workspaceId, modelTableId, versionNo);
             logicalDb = ver.logicalDbName();
             tableName = ver.tableName();
             dbComment = ver.dbComment();
@@ -858,7 +892,7 @@ public class ModelingService {
             indexes = ver.indexes();
             label = "已定版 v" + versionNo;
         } else {
-            ModelDraftView draft = getDraft(tenantId, modelTableId);
+            ModelDraftView draft = getDraft(tenantId, workspaceId, modelTableId);
             logicalDb = draft.logicalDbName();
             tableName = draft.tableName();
             dbComment = draft.dbComment();

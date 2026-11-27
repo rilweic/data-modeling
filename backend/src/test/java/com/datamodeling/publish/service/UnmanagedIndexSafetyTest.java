@@ -1,6 +1,7 @@
 package com.datamodeling.publish.service;
 
 import com.datamodeling.common.GlobalExceptionHandler.DomainException;
+import com.datamodeling.common.RequestContext;
 import com.datamodeling.common.RoleGuard;
 import com.datamodeling.common.SecretCipher;
 import com.datamodeling.engine.mysql.Mysql8Dialect;
@@ -97,11 +98,13 @@ class UnmanagedIndexSafetyTest {
     }
 
     @Test
-    void roleGuardEnforcesSingleWorkspaceBoundaryInV1() {
-        RoleGuard.requireSingleWorkspaceBoundary(1L);
-        assertThatThrownBy(() -> RoleGuard.requireSingleWorkspaceBoundary(2L))
+    void roleGuardEnforcesMatchingWorkspaceBoundary() {
+        RequestContext ws1Ctx = new RequestContext(1L, 1L, "alice", RoleGuard.WORKSPACE_ADMIN);
+        RoleGuard.requireMatchingWorkspace(ws1Ctx, null);
+        RoleGuard.requireMatchingWorkspace(ws1Ctx, 1L);
+        assertThatThrownBy(() -> RoleGuard.requireMatchingWorkspace(ws1Ctx, 2L))
                 .isInstanceOf(DomainException.class)
-                .hasMessageContaining("单工作空间");
+                .hasMessageContaining("不一致");
     }
 
     @Test

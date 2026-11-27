@@ -96,7 +96,11 @@ public class ReverseAndRelationService {
     ) {}
 
     public List<CandidateTableView> listCandidateTables(long tenantId, long datasourceId, String physicalSchema) {
-        DatasourceWithSecret ds = envService.loadDatasourceSecret(tenantId, RoleGuard.DEFAULT_WORKSPACE_ID, datasourceId);
+        return listCandidateTables(tenantId, RoleGuard.DEFAULT_WORKSPACE_ID, datasourceId, physicalSchema);
+    }
+
+    public List<CandidateTableView> listCandidateTables(long tenantId, long workspaceId, long datasourceId, String physicalSchema) {
+        DatasourceWithSecret ds = envService.loadDatasourceSecret(tenantId, workspaceId, datasourceId);
         List<PhysicalTableSummary> liveTables = introspector.listTablesInSchema(
                 ds.host(), ds.port(), ds.username(), ds.password(), physicalSchema.trim());
 
@@ -121,7 +125,7 @@ public class ReverseAndRelationService {
             RequestContext ctx, long workspaceId, long datasourceId, long environmentId,
             String physicalSchema, String tableName, long layerId, Long subjectAreaId, String logicalDbName
     ) {
-        envService.getEnvironment(ctx.tenantId(), environmentId);
+        envService.getEnvironment(ctx.tenantId(), workspaceId, environmentId);
         DatasourceWithSecret ds = envService.loadDatasourceSecret(ctx.tenantId(), workspaceId, datasourceId);
         String targetKey = mysql8Dialect.normalizeTargetKey(physicalSchema.trim(), null, tableName.trim(), ds.caseSensitivityMode());
 
@@ -251,9 +255,14 @@ public class ReverseAndRelationService {
 
     @Transactional
     public void deleteRelation(long tenantId, long relationId) {
+        deleteRelation(tenantId, RoleGuard.DEFAULT_WORKSPACE_ID, relationId);
+    }
+
+    @Transactional
+    public void deleteRelation(long tenantId, long workspaceId, long relationId) {
         relationMapper.delete(Wrappers.<MdlTableRelationEntity>lambdaQuery()
                 .eq(MdlTableRelationEntity::getTenantId, tenantId)
-                .eq(MdlTableRelationEntity::getWorkspaceId, RoleGuard.DEFAULT_WORKSPACE_ID)
+                .eq(MdlTableRelationEntity::getWorkspaceId, workspaceId)
                 .eq(MdlTableRelationEntity::getId, relationId));
     }
 

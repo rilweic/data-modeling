@@ -41,13 +41,12 @@ public final class RoleGuard {
     }
 
     /**
-     * Enforces the V1 single-workspace boundary on the server side so callers cannot
-     * probe or write into arbitrary non-default workspace IDs before multi-workspace RBAC is enabled.
+     * Ensures the explicitly passed workspaceId matches the authenticated workspace context.
      */
-    public static void requireSingleWorkspaceBoundary(Long workspaceId) {
-        if (workspaceId != null && workspaceId != DEFAULT_WORKSPACE_ID) {
+    public static void requireMatchingWorkspace(RequestContext ctx, Long workspaceId) {
+        if (workspaceId != null && workspaceId != ctx.workspaceId()) {
             throw new DomainException(HttpStatus.FORBIDDEN,
-                    "当前 V1 单工作空间模式仅允许访问默认工作空间 (workspaceId=" + DEFAULT_WORKSPACE_ID + ")");
+                    "请求参数 workspaceId=" + workspaceId + " 与当前授权工作空间 #" + ctx.workspaceId() + " 不一致");
         }
     }
 }

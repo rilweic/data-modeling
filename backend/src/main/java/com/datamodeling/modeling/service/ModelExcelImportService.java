@@ -574,7 +574,7 @@ public class ModelExcelImportService {
                                 ctx.tenantId(), workspaceId, "MYSQL", spec.logicalDbName, spec.tableName);
                         if (existingId.isPresent()) {
                             if (!overwrite) return "SKIPPED";
-                            ModelDraftView cur = modelingService.getDraft(ctx.tenantId(), existingId.get());
+                            ModelDraftView cur = modelingService.getDraft(ctx.tenantId(), workspaceId, existingId.get());
                             modelingService.saveDraft(ctx, existingId.get(), spec.subjectAreaId, spec.layerId,
                                     spec.tableName, spec.cnName, spec.tableType, spec.bizDescription, spec.dbComment,
                                     cur.lockVersion(), spec.columns);

@@ -2,10 +2,14 @@ package com.datamodeling.iam.api;
 
 import com.datamodeling.common.RequestContext;
 import com.datamodeling.common.RoleGuard;
+import com.datamodeling.iam.service.AuthService;
 import com.datamodeling.iam.service.EnvironmentService;
 import com.datamodeling.iam.service.EnvironmentService.ApprovalConfigView;
 import com.datamodeling.iam.service.GovernanceAndUserService;
 import com.datamodeling.iam.service.GovernanceAndUserService.*;
+import com.datamodeling.iam.service.WorkspaceService;
+import com.datamodeling.iam.service.WorkspaceService.WorkspaceMemberView;
+import com.datamodeling.iam.service.WorkspaceService.WorkspaceView;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.NotBlank;
@@ -19,10 +23,19 @@ public class GovernanceAndUserController {
 
     private final GovernanceAndUserService service;
     private final EnvironmentService environmentService;
+    private final WorkspaceService workspaceService;
+    private final AuthService authService;
 
-    public GovernanceAndUserController(GovernanceAndUserService service, EnvironmentService environmentService) {
+    public GovernanceAndUserController(
+            GovernanceAndUserService service,
+            EnvironmentService environmentService,
+            WorkspaceService workspaceService,
+            AuthService authService
+    ) {
         this.service = service;
         this.environmentService = environmentService;
+        this.workspaceService = workspaceService;
+        this.authService = authService;
     }
 
     public record CreateApprovalReq(Long workspaceId, @NotBlank String resourceType, @NotBlank String resourceId, @NotBlank String title) {}
@@ -31,33 +44,35 @@ public class GovernanceAndUserController {
     public record UpdateApprovalConfigReq(boolean requirePublishApproval, boolean requireApprovalForControlled,
                                           boolean requireApprovalForProd, boolean requireStandardApproval) {}
     public record CreateUserReq(@NotBlank String username, @NotBlank String displayName, @NotBlank String password, @NotBlank String roleCode) {}
+    public record CreateWorkspaceReq(@NotBlank String code, @NotBlank String name) {}
+    public record AssignWorkspaceMemberReq(@NotBlank String username, @NotBlank String roleCode) {}
 
     @GetMapping("/approvals")
     public List<ApprovalView> listApprovals(HttpServletRequest req,
-                                            @RequestParam(defaultValue = "1") long workspaceId,
+                                            @RequestParam(required = false) Long workspaceId,
                                             @RequestParam(required = false) String status) {
         RequestContext ctx = RequestContext.from(req);
-        RoleGuard.requireSingleWorkspaceBoundary(workspaceId);
-        return service.listApprovals(ctx, workspaceId, status);
+        RoleGuard.requireMatchingWorkspace(ctx, workspaceId);
+        return service.listApprovals(ctx, ctx.workspaceId(), status);
     }
 
     @GetMapping("/approvals/config")
     public ApprovalConfigView getApprovalConfig(HttpServletRequest req,
-                                                @RequestParam(defaultValue = "1") long workspaceId) {
+                                                @RequestParam(required = false) Long workspaceId) {
         RequestContext ctx = RequestContext.from(req);
         RoleGuard.requireAny(ctx, RoleGuard.TENANT_ADMIN, RoleGuard.WORKSPACE_ADMIN, RoleGuard.STANDARD_ADMIN);
-        RoleGuard.requireSingleWorkspaceBoundary(workspaceId);
-        return environmentService.getApprovalConfig(ctx.tenantId(), workspaceId);
+        RoleGuard.requireMatchingWorkspace(ctx, workspaceId);
+        return environmentService.getApprovalConfig(ctx.tenantId(), ctx.workspaceId());
     }
 
     @PutMapping("/approvals/config")
     public ApprovalConfigView updateApprovalConfig(HttpServletRequest req,
-                                                   @RequestParam(defaultValue = "1") long workspaceId,
+                                                   @RequestParam(required = false) Long workspaceId,
                                                    @RequestBody UpdateApprovalConfigReq body) {
         RequestContext ctx = RequestContext.from(req);
         RoleGuard.requireAny(ctx, RoleGuard.TENANT_ADMIN, RoleGuard.WORKSPACE_ADMIN);
-        RoleGuard.requireSingleWorkspaceBoundary(workspaceId);
-        return environmentService.updateApprovalConfig(ctx, workspaceId, new ApprovalConfigView(
+        RoleGuard.requireMatchingWorkspace(ctx, workspaceId);
+        return environmentService.updateApprovalConfig(ctx, ctx.workspaceId(), new ApprovalConfigView(
                 body.requirePublishApproval(),
                 body.requireApprovalForControlled(),
                 body.requireApprovalForProd(),
@@ -69,8 +84,8 @@ public class GovernanceAndUserController {
     public ApprovalView createApproval(HttpServletRequest req, @Valid @RequestBody CreateApprovalReq body) {
         RequestContext ctx = RequestContext.from(req);
         RoleGuard.requireAny(ctx, RoleGuard.TENANT_ADMIN, RoleGuard.STANDARD_ADMIN, RoleGuard.WORKSPACE_ADMIN, RoleGuard.DW_DEVELOPER);
-        RoleGuard.requireSingleWorkspaceBoundary(body.workspaceId());
-        return service.createApproval(ctx, body.workspaceId(), body.resourceType(), body.resourceId(), body.title());
+        RoleGuard.requireMatchingWorkspace(ctx, body.workspaceId());
+        return service.createApproval(ctx, ctx.workspaceId(), body.resourceType(), body.resourceId(), body.title());
     }
 
     @PostMapping("/approvals/{id}/decide")
@@ -89,10 +104,10 @@ public class GovernanceAndUserController {
     }
 
     @GetMapping("/audit/logs")
-    public List<AuditLogView> listAuditLogs(HttpServletRequest req, @RequestParam(defaultValue = "1") long workspaceId) {
+    public List<AuditLogView> listAuditLogs(HttpServletRequest req, @RequestParam(required = false) Long workspaceId) {
         RequestContext ctx = RequestContext.from(req);
-        RoleGuard.requireSingleWorkspaceBoundary(workspaceId);
-        return service.listAuditLogs(ctx, workspaceId);
+        RoleGuard.requireMatchingWorkspace(ctx, workspaceId);
+        return service.listAuditLogs(ctx, ctx.workspaceId());
     }
 
     @GetMapping("/iam/users")
@@ -108,5 +123,38 @@ public class GovernanceAndUserController {
         RoleGuard.requireAny(ctx, RoleGuard.TENANT_ADMIN);
         RoleGuard.requireValidRoleCode(body.roleCode());
         return service.createUser(ctx, body.username(), body.displayName(), body.password(), body.roleCode().trim().toUpperCase());
+    }
+
+    @GetMapping("/iam/workspaces")
+    public List<WorkspaceView> listWorkspaces(HttpServletRequest req) {
+        RequestContext ctx = RequestContext.from(req);
+        String token = AuthController.extractBearerToken(req);
+        String tenantRole = authService.resolveToken(token)
+                .map(AuthService.UserInfo::roleCode)
+                .orElse(ctx.roleCode());
+        return workspaceService.listAccessibleWorkspaces(ctx.tenantId(), ctx.actorId(), tenantRole);
+    }
+
+    @PostMapping("/iam/workspaces")
+    public WorkspaceView createWorkspace(HttpServletRequest req, @Valid @RequestBody CreateWorkspaceReq body) {
+        RequestContext ctx = RequestContext.from(req);
+        return workspaceService.createWorkspace(ctx, body.code(), body.name());
+    }
+
+    @GetMapping("/iam/workspaces/{id}/members")
+    public List<WorkspaceMemberView> listWorkspaceMembers(HttpServletRequest req, @PathVariable long id) {
+        return workspaceService.listWorkspaceMembers(RequestContext.from(req), id);
+    }
+
+    @PutMapping("/iam/workspaces/{id}/members")
+    public WorkspaceMemberView assignWorkspaceMember(HttpServletRequest req,
+                                                     @PathVariable long id,
+                                                     @Valid @RequestBody AssignWorkspaceMemberReq body) {
+        return workspaceService.assignWorkspaceMemberRole(RequestContext.from(req), id, body.username(), body.roleCode());
+    }
+
+    @DeleteMapping("/iam/workspaces/{id}/members/{username}")
+    public void removeWorkspaceMember(HttpServletRequest req, @PathVariable long id, @PathVariable String username) {
+        workspaceService.removeWorkspaceMember(RequestContext.from(req), id, username);
     }
 }

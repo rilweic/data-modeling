@@ -41,6 +41,24 @@ export interface ApprovalConfigView {
   requireStandardApproval: boolean
 }
 
+export interface WorkspaceView {
+  id: number
+  code: string
+  name: string
+  effectiveRoleCode: string
+  createdAt: string | null
+}
+
+export interface WorkspaceMemberView {
+  id: number
+  workspaceId: number
+  username: string
+  displayName: string
+  tenantRoleCode: string
+  workspaceRoleCode: string
+  updatedAt: string | null
+}
+
 export const governanceApi = {
   listApprovals: (status?: string) =>
     apiRequest<ApprovalView[]>(`/api/v1/approvals${status ? `?status=${status}` : ''}`),
@@ -57,4 +75,18 @@ export const governanceApi = {
   listUsers: () => apiRequest<UserSummaryView[]>('/api/v1/iam/users'),
   createUser: (payload: { username: string; displayName: string; password: string; roleCode: string }) =>
     apiRequest<UserSummaryView>('/api/v1/iam/users', { method: 'POST', body: JSON.stringify(payload) }),
+  listWorkspaces: () => apiRequest<WorkspaceView[]>('/api/v1/iam/workspaces'),
+  createWorkspace: (payload: { code: string; name: string }) =>
+    apiRequest<WorkspaceView>('/api/v1/iam/workspaces', { method: 'POST', body: JSON.stringify(payload) }),
+  listWorkspaceMembers: (workspaceId: number) =>
+    apiRequest<WorkspaceMemberView[]>(`/api/v1/iam/workspaces/${workspaceId}/members`),
+  assignWorkspaceMember: (workspaceId: number, payload: { username: string; roleCode: string }) =>
+    apiRequest<WorkspaceMemberView>(`/api/v1/iam/workspaces/${workspaceId}/members`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+  removeWorkspaceMember: (workspaceId: number, username: string) =>
+    apiRequest<void>(`/api/v1/iam/workspaces/${workspaceId}/members/${encodeURIComponent(username)}`, {
+      method: 'DELETE',
+    }),
 }

@@ -29,6 +29,7 @@ public class GovernanceAndUserService {
     private final SysApprovalRequestMapper approvalMapper;
     private final IamUserMapper userMapper;
     private final AuthService authService;
+    private final WorkspaceService workspaceService;
     private final AuditAndOutboxWriter auditWriter;
     private final List<ApprovalTargetBinder> targetBinders;
 
@@ -36,12 +37,14 @@ public class GovernanceAndUserService {
             SysApprovalRequestMapper approvalMapper,
             IamUserMapper userMapper,
             AuthService authService,
+            WorkspaceService workspaceService,
             AuditAndOutboxWriter auditWriter,
             List<ApprovalTargetBinder> targetBinders
     ) {
         this.approvalMapper = approvalMapper;
         this.userMapper = userMapper;
         this.authService = authService;
+        this.workspaceService = workspaceService;
         this.auditWriter = auditWriter;
         this.targetBinders = targetBinders == null ? List.of() : targetBinders;
     }
@@ -164,13 +167,14 @@ public class GovernanceAndUserService {
     public ApprovalView createApproval(RequestContext ctx, Long workspaceId, String resourceType, String resourceId, String title) {
         String normType = resourceType == null ? "" : resourceType.trim().toUpperCase();
         boolean isStandardResource = STANDARD_RESOURCE_TYPES.contains(normType);
-        Long effectiveWorkspaceId = isStandardResource ? null : RoleGuard.DEFAULT_WORKSPACE_ID;
+        long activeWsId = workspaceId != null ? workspaceId : ctx.workspaceId();
+        Long effectiveWorkspaceId = isStandardResource ? null : activeWsId;
         String effectiveResourceId = resourceId == null ? "" : resourceId.trim();
 
         // Pre-insert hook acquires domain row locks FIRST (consistent lock ordering) and freezes draft revision if applicable
         for (ApprovalTargetBinder binder : targetBinders) {
             if (binder.supports(normType)) {
-                String frozen = binder.prepareBeforeCreate(ctx.tenantId(), RoleGuard.DEFAULT_WORKSPACE_ID, normType, effectiveResourceId);
+                String frozen = binder.prepareBeforeCreate(ctx.tenantId(), activeWsId, normType, effectiveResourceId);
                 if (frozen != null && !frozen.isBlank()) {
                     effectiveResourceId = frozen;
                 }
@@ -190,7 +194,7 @@ public class GovernanceAndUserService {
         long id = entity.getId();
         for (ApprovalTargetBinder binder : targetBinders) {
             if (binder.supports(normType)) {
-                binder.bindOnCreate(ctx.tenantId(), RoleGuard.DEFAULT_WORKSPACE_ID, normType, effectiveResourceId, id, ctx.actorId());
+                binder.bindOnCreate(ctx.tenantId(), activeWsId, normType, effectiveResourceId, id, ctx.actorId());
             }
         }
         return getApproval(ctx.tenantId(), id);
@@ -198,12 +202,13 @@ public class GovernanceAndUserService {
 
     @Transactional
     public ApprovalView decideApproval(RequestContext ctx, long approvalId, boolean approve, String comment) {
+        long activeWsId = ctx.workspaceId();
         SysApprovalRequestEntity req = approvalMapper.selectOne(Wrappers.<SysApprovalRequestEntity>lambdaQuery()
                 .eq(SysApprovalRequestEntity::getTenantId, ctx.tenantId())
                 .eq(SysApprovalRequestEntity::getId, approvalId)
                 .and(w -> w.isNull(SysApprovalRequestEntity::getWorkspaceId)
                         .or()
-                        .eq(SysApprovalRequestEntity::getWorkspaceId, RoleGuard.DEFAULT_WORKSPACE_ID))
+                        .eq(SysApprovalRequestEntity::getWorkspaceId, activeWsId))
                 .last("LIMIT 1"));
         if (req == null) {
             throw new DomainException(HttpStatus.NOT_FOUND, "审批单不存在或不属于当前工作空间");
@@ -213,28 +218,29 @@ public class GovernanceAndUserService {
 
         String nextStatus = approve ? STATUS_APPROVED : STATUS_REJECTED;
         int updated = approvalMapper.decidePendingApproval(
-                ctx.tenantId(), RoleGuard.DEFAULT_WORKSPACE_ID, approvalId, nextStatus, ctx.actorId(), comment);
+                ctx.tenantId(), activeWsId, approvalId, nextStatus, ctx.actorId(), comment);
         if (updated == 0) {
             throw new DomainException(HttpStatus.CONFLICT, "审批单不存在或已被处理");
         }
         for (ApprovalTargetBinder binder : targetBinders) {
             if (binder.supports(resourceType)) {
-                binder.onDecided(ctx.tenantId(), RoleGuard.DEFAULT_WORKSPACE_ID, approvalId, approve, ctx.actorId());
+                binder.onDecided(ctx.tenantId(), activeWsId, approvalId, approve, ctx.actorId());
             }
         }
-        auditWriter.recordAudit(ctx.tenantId(), null, ctx.actorId(), "DECIDE_APPROVAL",
+        auditWriter.recordAudit(ctx.tenantId(), req.getWorkspaceId(), ctx.actorId(), "DECIDE_APPROVAL",
                 "APPROVAL", String.valueOf(approvalId), STATUS_PENDING, nextStatus, comment);
         return getApproval(ctx.tenantId(), approvalId);
     }
 
     @Transactional
     public ApprovalView withdrawApproval(RequestContext ctx, long approvalId, String reason) {
+        long activeWsId = ctx.workspaceId();
         SysApprovalRequestEntity req = approvalMapper.selectOne(Wrappers.<SysApprovalRequestEntity>lambdaQuery()
                 .eq(SysApprovalRequestEntity::getTenantId, ctx.tenantId())
                 .eq(SysApprovalRequestEntity::getId, approvalId)
                 .and(w -> w.isNull(SysApprovalRequestEntity::getWorkspaceId)
                         .or()
-                        .eq(SysApprovalRequestEntity::getWorkspaceId, RoleGuard.DEFAULT_WORKSPACE_ID))
+                        .eq(SysApprovalRequestEntity::getWorkspaceId, activeWsId))
                 .last("LIMIT 1"));
         if (req == null) {
             throw new DomainException(HttpStatus.NOT_FOUND, "审批单不存在或不属于当前工作空间");
@@ -245,13 +251,13 @@ public class GovernanceAndUserService {
         }
         String comment = (reason == null || reason.isBlank()) ? "申请人撤回审批" : reason.trim();
         int updated = approvalMapper.withdrawPendingApproval(
-                ctx.tenantId(), RoleGuard.DEFAULT_WORKSPACE_ID, approvalId, ctx.actorId(), comment);
+                ctx.tenantId(), activeWsId, approvalId, ctx.actorId(), comment);
         if (updated == 0) {
             throw new DomainException(HttpStatus.CONFLICT, "审批单不存在或已非待审批状态，无法撤回");
         }
         for (ApprovalTargetBinder binder : targetBinders) {
             if (binder.supports(req.getResourceType())) {
-                binder.onWithdrawn(ctx.tenantId(), RoleGuard.DEFAULT_WORKSPACE_ID, approvalId, ctx.actorId());
+                binder.onWithdrawn(ctx.tenantId(), activeWsId, approvalId, ctx.actorId());
             }
         }
         auditWriter.recordAudit(ctx.tenantId(), req.getWorkspaceId(), ctx.actorId(), "WITHDRAW_APPROVAL",
@@ -263,23 +269,24 @@ public class GovernanceAndUserService {
         if (approvalId == null) {
             return;
         }
+        long activeWsId = ctx.workspaceId();
         SysApprovalRequestEntity req = approvalMapper.selectOne(Wrappers.<SysApprovalRequestEntity>lambdaQuery()
                 .eq(SysApprovalRequestEntity::getTenantId, ctx.tenantId())
                 .eq(SysApprovalRequestEntity::getId, approvalId)
                 .and(w -> w.isNull(SysApprovalRequestEntity::getWorkspaceId)
                         .or()
-                        .eq(SysApprovalRequestEntity::getWorkspaceId, RoleGuard.DEFAULT_WORKSPACE_ID))
+                        .eq(SysApprovalRequestEntity::getWorkspaceId, activeWsId))
                 .last("LIMIT 1"));
         if (req == null || !STATUS_PENDING.equals(req.getStatus())) {
             return;
         }
         String comment = (reason == null || reason.isBlank()) ? "关联发布单已撤销" : reason.trim();
         int updated = approvalMapper.withdrawPendingApproval(
-                ctx.tenantId(), RoleGuard.DEFAULT_WORKSPACE_ID, approvalId, ctx.actorId(), comment);
+                ctx.tenantId(), activeWsId, approvalId, ctx.actorId(), comment);
         if (updated > 0) {
             for (ApprovalTargetBinder binder : targetBinders) {
                 if (binder.supports(req.getResourceType())) {
-                    binder.onWithdrawn(ctx.tenantId(), RoleGuard.DEFAULT_WORKSPACE_ID, approvalId, ctx.actorId());
+                    binder.onWithdrawn(ctx.tenantId(), activeWsId, approvalId, ctx.actorId());
                 }
             }
             auditWriter.recordAudit(ctx.tenantId(), req.getWorkspaceId(), ctx.actorId(), "WITHDRAW_APPROVAL",
@@ -366,6 +373,7 @@ public class GovernanceAndUserService {
         userMapper.insert(entity);
 
         long id = entity.getId();
+        workspaceService.grantInitialMembership(ctx.tenantId(), ctx.workspaceId(), username.trim(), roleCode.trim(), ctx.actorId());
         auditWriter.recordAudit(ctx.tenantId(), null, ctx.actorId(), "CREATE_USER",
                 "USER", String.valueOf(id), null, username.trim() + " (" + roleCode + ")", null);
         return listUsers(ctx.tenantId()).stream().filter(u -> u.id() == id).findFirst().orElseThrow();

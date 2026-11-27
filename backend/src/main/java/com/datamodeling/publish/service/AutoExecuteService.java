@@ -178,7 +178,7 @@ public class AutoExecuteService {
             }
         }
 
-        PublishBatchView batchView = created.batchId() == null ? null : publishAndAuditService.getBatch(ctx.tenantId(), created.batchId(),
+        PublishBatchView batchView = created.batchId() == null ? null : publishAndAuditService.getBatch(ctx.tenantId(), workspaceId, created.batchId(),
                 isDirect ? null : created.createdPlans());
         return new CommitBatchResult(
                 batchView,
@@ -193,14 +193,15 @@ public class AutoExecuteService {
     }
 
     public BatchPlanActionResult cancelBatch(RequestContext ctx, long batchId) {
-        List<Long> planIds = publishAndAuditService.listPlanIdsInBatch(ctx.tenantId(), batchId);
+        long wsId = ctx.workspaceId();
+        List<Long> planIds = publishAndAuditService.listPlanIdsInBatch(ctx.tenantId(), wsId, batchId);
         if (planIds.isEmpty()) {
             return new BatchPlanActionResult(0, 0, 0, 0, List.of());
         }
         // Group PENDING_APPROVAL plans sharing an approval_id so batch approvals are withdrawn atomically via withdrawApproval
         List<PubPublishPlanEntity> entities = publishPlanMapper.selectList(Wrappers.<PubPublishPlanEntity>lambdaQuery()
                 .eq(PubPublishPlanEntity::getTenantId, ctx.tenantId())
-                .eq(PubPublishPlanEntity::getWorkspaceId, RoleGuard.DEFAULT_WORKSPACE_ID)
+                .eq(PubPublishPlanEntity::getWorkspaceId, wsId)
                 .in(PubPublishPlanEntity::getId, planIds));
         Map<Long, List<PubPublishPlanEntity>> pendingByApproval = new LinkedHashMap<>();
         for (PubPublishPlanEntity e : entities) {
@@ -223,7 +224,7 @@ public class AutoExecuteService {
                 governanceService.withdrawApproval(ctx, approvalId, "撤销物化批次 #" + batchId);
                 for (PubPublishPlanEntity pe : group) {
                     handledPlanIds.add(pe.getId());
-                    PublishPlanView pv = publishAndAuditService.getPublishPlan(ctx.tenantId(), pe.getId());
+                    PublishPlanView pv = publishAndAuditService.getPublishPlan(ctx.tenantId(), wsId, pe.getId());
                     ok++;
                     items.add(new BatchActionItemResult(pe.getId(), pv.tableName(), "SUCCEEDED", "已撤回共享批次审批并撤销"));
                 }
@@ -253,7 +254,7 @@ public class AutoExecuteService {
         int ok = 0, skip = 0, fail = 0;
         for (Long id : planIds) {
             try {
-                PublishPlanView p = publishAndAuditService.getPublishPlan(ctx.tenantId(), id);
+                PublishPlanView p = publishAndAuditService.getPublishPlan(ctx.tenantId(), ctx.workspaceId(), id);
                 if (!PublishStatus.READY.name().equals(p.status())) {
                     skip++;
                     items.add(new BatchActionItemResult(id, p.tableName(), "SKIPPED", "当前状态 [" + p.status() + "] 不可执行"));
@@ -296,7 +297,7 @@ public class AutoExecuteService {
         int ok = 0, skip = 0, fail = 0;
         for (Long id : planIds) {
             try {
-                PublishPlanView p = publishAndAuditService.getPublishPlan(ctx.tenantId(), id);
+                PublishPlanView p = publishAndAuditService.getPublishPlan(ctx.tenantId(), ctx.workspaceId(), id);
                 if (!CANCELLABLE_STATUSES.contains(p.status())) {
                     skip++;
                     items.add(new BatchActionItemResult(id, p.tableName(), "SKIPPED", "当前状态 [" + p.status() + "] 不可撤销"));
@@ -314,16 +315,17 @@ public class AutoExecuteService {
     }
 
     public PublishPlanView executePlan(RequestContext ctx, long planId, boolean confirmHighRisk) {
+        long activeWsId = ctx.workspaceId();
         PubPublishPlanEntity plan = publishPlanMapper.selectOne(Wrappers.<PubPublishPlanEntity>lambdaQuery()
                 .eq(PubPublishPlanEntity::getTenantId, ctx.tenantId())
-                .eq(PubPublishPlanEntity::getWorkspaceId, RoleGuard.DEFAULT_WORKSPACE_ID)
+                .eq(PubPublishPlanEntity::getWorkspaceId, activeWsId)
                 .eq(PubPublishPlanEntity::getId, planId)
                 .last("LIMIT 1"));
         if (plan == null) {
             throw new DomainException(HttpStatus.NOT_FOUND, "物化单不存在或不属于当前工作空间: " + planId);
         }
 
-        EnvironmentView env = envService.getEnvironment(ctx.tenantId(), plan.getEnvironmentId());
+        EnvironmentView env = envService.getEnvironment(ctx.tenantId(), activeWsId, plan.getEnvironmentId());
         String envCode = env.envCode();
         String controlMode = env.controlMode();
         boolean isControlled = !EnvironmentService.MODE_DIRECT.equalsIgnoreCase(controlMode);
@@ -333,7 +335,7 @@ public class AutoExecuteService {
             RoleGuard.requireAny(ctx, RoleGuard.TENANT_ADMIN, RoleGuard.WORKSPACE_ADMIN, RoleGuard.DW_DEVELOPER);
         }
 
-        publishAndAuditService.requireApprovedIfRequired(ctx.tenantId(), planId);
+        publishAndAuditService.requireApprovedIfRequired(ctx.tenantId(), activeWsId, planId);
 
         if (EnvironmentService.MODE_CONTROLLED_EXPORT_ONLY.equalsIgnoreCase(controlMode)) {
             throw new DomainException(HttpStatus.FORBIDDEN,
@@ -381,13 +383,13 @@ public class AutoExecuteService {
         String quarantineReason = "Unexpected error during DDL execution for plan #" + planId;
 
         try {
-            ModelVersionSnapshot ver = modelingService.getVersion(ctx.tenantId(), modelTableId, modelVersionNo);
+            ModelVersionSnapshot ver = modelingService.getVersion(ctx.tenantId(), workspaceId, modelTableId, modelVersionNo);
             DbMappingView currentMapping = envService.listDbMappings(ctx.tenantId(), workspaceId).stream()
                     .filter(m -> m.environmentId() == environmentId && m.engineType().equalsIgnoreCase(ver.engineType())
                             && m.logicalDbName().equals(ver.logicalDbName()))
                     .findFirst().orElse(null);
 
-            DatasourceWithSecret frozenDs = envService.loadDatasourceSecret(ctx.tenantId(), frozenDatasourceId);
+            DatasourceWithSecret frozenDs = envService.loadDatasourceSecret(ctx.tenantId(), workspaceId, frozenDatasourceId);
 
             // P0-2: Verify mapping version, datasource, physical instance, AND canonical target key match frozen plan!
             String currentTargetKey = currentMapping == null ? null :
@@ -406,7 +408,7 @@ public class AutoExecuteService {
                 auditWriter.recordAudit(ctx.tenantId(), workspaceId, ctx.actorId(), "AUTO_EXECUTE_MAPPING_DRIFT",
                         "PUBLISH_PLAN", String.valueOf(planId), frozenTargetKey + "@v" + frozenMappingVer,
                         String.valueOf(currentTargetKey), "Frozen target or mapping changed; aborted before execution");
-                return publishAndAuditService.getPublishPlan(ctx.tenantId(), planId);
+                return publishAndAuditService.getPublishPlan(ctx.tenantId(), workspaceId, planId);
             }
 
             // Pre-Flight live introspection on the verified frozen target
@@ -427,7 +429,7 @@ public class AutoExecuteService {
                 }
                 auditWriter.recordAudit(ctx.tenantId(), workspaceId, ctx.actorId(), "AUTO_EXECUTE_PREFLIGHT_FAILED",
                         "PUBLISH_PLAN", String.valueOf(planId), baselineHash, preflight.schemaHash(), preflightReason);
-                return publishAndAuditService.getPublishPlan(ctx.tenantId(), planId);
+                return publishAndAuditService.getPublishPlan(ctx.tenantId(), workspaceId, planId);
             }
 
             List<PubPublishStatementEntity> stmts = publishStatementMapper.selectList(Wrappers.<PubPublishStatementEntity>lambdaQuery()
@@ -476,7 +478,7 @@ public class AutoExecuteService {
                             .set(PubPublishStatementEntity::getErrorMsg, res.errorMessage())
                             .eq(PubPublishStatementEntity::getId, stmtId));
                     updatePlanStatus(planId, "EXECUTION_UNKNOWN", ctx.actorId());
-                    return publishAndAuditService.getPublishPlan(ctx.tenantId(), planId);
+                    return publishAndAuditService.getPublishPlan(ctx.tenantId(), workspaceId, planId);
                 } else {
                     publishStatementMapper.update(null, Wrappers.<PubPublishStatementEntity>lambdaUpdate()
                             .set(PubPublishStatementEntity::getStatus, "FAILED")
@@ -489,7 +491,7 @@ public class AutoExecuteService {
                             .eq(PubPublishStatementEntity::getStatus, "PENDING"));
                     updatePlanStatus(planId, "PARTIAL_FAILED", ctx.actorId());
                     safeToReleaseLock = true;
-                    return publishAndAuditService.getPublishPlan(ctx.tenantId(), planId);
+                    return publishAndAuditService.getPublishPlan(ctx.tenantId(), workspaceId, planId);
                 }
             }
 
@@ -501,7 +503,7 @@ public class AutoExecuteService {
                 transaction.executeWithoutResult(tx -> {
                     requireOwnedLock(planId, lockOwner);
                     boolean advanced = deploymentPointerService.tryAdvancePointer(
-                            ctx.tenantId(), modelTableId, environmentId, baseDeployRev, frozenMappingVer,
+                            ctx.tenantId(), workspaceId, modelTableId, environmentId, baseDeployRev, frozenMappingVer,
                             modelVersionNo, targetHash, planId);
                     String finalStatus = advanced ? "SUCCEEDED" : "VERIFIED_STALE";
                     updatePlanStatus(planId, finalStatus, ctx.actorId());
@@ -513,7 +515,7 @@ public class AutoExecuteService {
                 quarantineReason = "Post-execution schema hash mismatch on plan #" + planId;
                 updatePlanStatus(planId, "EXECUTION_UNKNOWN", ctx.actorId());
             }
-            return publishAndAuditService.getPublishPlan(ctx.tenantId(), planId);
+            return publishAndAuditService.getPublishPlan(ctx.tenantId(), workspaceId, planId);
         } catch (RuntimeException ex) {
             quarantineReason = "Exception during plan #" + planId + ": " + ex.getMessage();
             if (claimedForExecution && !safeToReleaseLock) {
@@ -538,9 +540,10 @@ public class AutoExecuteService {
 
     private PublishPlanView cancelPlanInTx(RequestContext ctx, long planId) {
         RoleGuard.requireAny(ctx, RoleGuard.TENANT_ADMIN, RoleGuard.WORKSPACE_ADMIN, RoleGuard.DW_DEVELOPER);
+        long wsId = ctx.workspaceId();
         return transaction.execute(status -> {
             PubPublishPlanEntity plan = publishPlanMapper.selectPlanForUpdate(
-                    ctx.tenantId(), RoleGuard.DEFAULT_WORKSPACE_ID, planId);
+                    ctx.tenantId(), wsId, planId);
             if (plan == null) {
                 throw new DomainException(HttpStatus.NOT_FOUND, "物化单不存在或不属于当前工作空间: " + planId);
             }
@@ -550,7 +553,7 @@ public class AutoExecuteService {
             if (plan.getApprovalId() != null && PublishStatus.PENDING_APPROVAL.name().equals(plan.getStatus())) {
                 Long sharedSiblings = publishPlanMapper.selectCount(Wrappers.<PubPublishPlanEntity>lambdaQuery()
                         .eq(PubPublishPlanEntity::getTenantId, ctx.tenantId())
-                        .eq(PubPublishPlanEntity::getWorkspaceId, RoleGuard.DEFAULT_WORKSPACE_ID)
+                        .eq(PubPublishPlanEntity::getWorkspaceId, wsId)
                         .eq(PubPublishPlanEntity::getApprovalId, plan.getApprovalId())
                         .eq(PubPublishPlanEntity::getStatus, PublishStatus.PENDING_APPROVAL.name())
                         .ne(PubPublishPlanEntity::getId, planId));
@@ -564,7 +567,7 @@ public class AutoExecuteService {
                     .set(PubPublishPlanEntity::getStatus, PublishStatus.CANCELLED.name())
                     .set(PubPublishPlanEntity::getUpdatedBy, ctx.actorId())
                     .eq(PubPublishPlanEntity::getTenantId, ctx.tenantId())
-                    .eq(PubPublishPlanEntity::getWorkspaceId, RoleGuard.DEFAULT_WORKSPACE_ID)
+                    .eq(PubPublishPlanEntity::getWorkspaceId, wsId)
                     .eq(PubPublishPlanEntity::getId, planId)
                     .in(PubPublishPlanEntity::getStatus, CANCELLABLE_STATUSES));
             if (updated == 0) {
@@ -575,7 +578,7 @@ public class AutoExecuteService {
             }
             auditWriter.recordAudit(ctx.tenantId(), plan.getWorkspaceId(), ctx.actorId(), "CANCEL_PUBLISH_PLAN",
                     "PUBLISH_PLAN", String.valueOf(planId), plan.getStatus(), PublishStatus.CANCELLED.name(), null);
-            return publishAndAuditService.getPublishPlan(ctx.tenantId(), planId);
+            return publishAndAuditService.getPublishPlan(ctx.tenantId(), wsId, planId);
         });
     }
 
@@ -599,7 +602,7 @@ public class AutoExecuteService {
             throw new DomainException(HttpStatus.BAD_REQUEST, "解除隔离必须填写人工核查说明");
         }
         QuarantinedLockDetailRow row = targetLockMapper.selectQuarantinedLockDetail(
-                ctx.tenantId(), RoleGuard.DEFAULT_WORKSPACE_ID, lockId);
+                ctx.tenantId(), ctx.workspaceId(), lockId);
         if (row == null) {
             throw new DomainException(HttpStatus.NOT_FOUND, "未找到待核查隔离锁");
         }
@@ -612,7 +615,7 @@ public class AutoExecuteService {
         String physicalDb = target.database();
         String tableName = target.table();
 
-        DatasourceWithSecret ds = envService.loadDatasourceSecret(ctx.tenantId(), datasourceId);
+        DatasourceWithSecret ds = envService.loadDatasourceSecret(ctx.tenantId(), workspaceId, datasourceId);
         if (ds.physicalInstanceId() != physicalInstanceId) {
             throw new DomainException(HttpStatus.CONFLICT, "数据源物理实例已变化，无法核查原发布目标");
         }

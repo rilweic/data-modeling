@@ -91,8 +91,8 @@ class PublishAndComplianceRegressionTest {
                 "dw_old", "dwd_order_v1", "订单v1", "NORMAL", "", "", "hash-v1",
                 "dev", LocalDateTime.now(), List.of(idCol));
 
-        when(modelingService.listVersions(1L, 100L)).thenReturn(List.of(latestV2, deployedV1));
-        when(modelingService.getVersion(1L, 100L, 1)).thenReturn(deployedV1);
+        when(modelingService.listVersions(1L, 1L, 100L)).thenReturn(List.of(latestV2, deployedV1));
+        when(modelingService.getVersion(1L, 1L, 100L, 1)).thenReturn(deployedV1);
         when(modelingService.getLayer(1L, 1L)).thenReturn(new LayerView(1L, "DWD", "明细层", "WARN", null, false));
         when(modelingService.listTableNamesInWorkspace(1L, 1L)).thenReturn(Map.of(100L, "dwd_order_v2"));
 
@@ -175,7 +175,7 @@ class PublishAndComplianceRegressionTest {
                 "dev", LocalDateTime.now(), List.of(idCol));
 
         when(modelingService.listModelTables(1L, 1L)).thenReturn(List.of(tblSummary));
-        when(modelingService.getVersion(1L, 10L, 1)).thenReturn(ver1);
+        when(modelingService.getVersion(1L, 1L, 10L, 1)).thenReturn(ver1);
         when(modelingService.findTableIdentity(1L, 1L, 10L)).thenReturn(new ModelTableIdentity(10L, 1L, "MYSQL", "dw_test", "dwd_t1"));
         when(modelingService.toCanonicalSchema(eq("dwd_t1"), anyString(), any(), any())).thenReturn(
                 new CanonicalTableSchema("dwd_t1", "InnoDB", "utf8mb4", "utf8mb4_0900_ai_ci", "",
@@ -188,8 +188,9 @@ class PublishAndComplianceRegressionTest {
                 new DbMappingView(1L, 1L, "DEV", "MYSQL", "dw_test", 2L, "dev-ds", "phys_dev", 1)));
         when(envService.loadDatasourceSecret(1L, 1L, 2L)).thenReturn(
                 new DatasourceWithSecret(2L, 20L, "MYSQL", CaseSensitivityMode.CASE_SENSITIVE, "127.0.0.1", 3306, "ro", "pw"));
-        when(envService.getEnvironment(1L, 1L)).thenReturn(
-                new EnvironmentView(1L, 1L, "DEV", "开发", 1, EnvironmentService.MODE_DIRECT, "WARN", null));
+        EnvironmentView devEnv = new EnvironmentView(1L, 1L, "DEV", "开发", 1, EnvironmentService.MODE_DIRECT, "WARN", null);
+        when(envService.getEnvironment(1L, 1L)).thenReturn(devEnv);
+        when(envService.getEnvironment(1L, 1L, 1L)).thenReturn(devEnv);
         when(envService.getApprovalConfig(1L, 1L)).thenReturn(new ApprovalConfigView(false, false, false, false));
 
         when(introspector.introspectTable("127.0.0.1", 3306, "ro", "pw", "phys_dev", "dwd_t1", CaseSensitivityMode.CASE_SENSITIVE))
@@ -252,8 +253,9 @@ class PublishAndComplianceRegressionTest {
                 deploymentPointerService, auditWriter, new ObjectMapper(), txManager);
 
         RequestContext ctx = new RequestContext(1L, "admin", RoleGuard.TENANT_ADMIN);
-        when(envService.getEnvironment(1L, 2L)).thenReturn(
-                new EnvironmentView(2L, 1L, "PROD", "生产", 2, EnvironmentService.MODE_CONTROLLED_EXPORT_ONLY, "BLOCK_EXPORT_ONLY", null));
+        EnvironmentView prodEnv = new EnvironmentView(2L, 1L, "PROD", "生产", 2, EnvironmentService.MODE_CONTROLLED_EXPORT_ONLY, "BLOCK_EXPORT_ONLY", null);
+        when(envService.getEnvironment(1L, 2L)).thenReturn(prodEnv);
+        when(envService.getEnvironment(1L, 1L, 2L)).thenReturn(prodEnv);
         when(deploymentPointerService.load(1L, 10L, 2L)).thenReturn(
                 new EnvDeploymentState(2L, 2, "hash-v2", 1, 3));
 
@@ -273,7 +275,7 @@ class PublishAndComplianceRegressionTest {
                 101L, 10L, 1, "DDL_CHANGE", null, 1L, "MYSQL",
                 "dw_test", "dwd_t1", "测试表", "NORMAL", "", "", "hash-v1",
                 "admin", LocalDateTime.now(), List.of(idCol));
-        when(modelingService.getVersion(1L, 10L, 1)).thenReturn(ver1);
+        when(modelingService.getVersion(1L, 1L, 10L, 1)).thenReturn(ver1);
         when(modelingService.findTableIdentity(1L, 1L, 10L)).thenReturn(new ModelTableIdentity(10L, 1L, "MYSQL", "dw_test", "dwd_t1"));
         CanonicalTableSchema v1Schema = new CanonicalTableSchema("dwd_t1", "InnoDB", "utf8mb4", "utf8mb4_0900_ai_ci", "",
                 List.of(new CanonicalTableSchema.CanonicalColumn(
@@ -357,8 +359,9 @@ class PublishAndComplianceRegressionTest {
         parent.setExecMode("DIRECT_EXEC");
         parent.setStatus("PARTIAL_FAILED");
 
-        when(envService.getEnvironment(1L, 1L)).thenReturn(
-                new EnvironmentView(1L, 1L, "DEV", "开发", 1, EnvironmentService.MODE_DIRECT, "WARN", null));
+        EnvironmentView devEnv2 = new EnvironmentView(1L, 1L, "DEV", "开发", 1, EnvironmentService.MODE_DIRECT, "WARN", null);
+        when(envService.getEnvironment(1L, 1L)).thenReturn(devEnv2);
+        when(envService.getEnvironment(1L, 1L, 1L)).thenReturn(devEnv2);
         when(publishPlanMapper.selectOne(any())).thenReturn(parent);
 
         // 1. Blocked if target lock / quarantine still exists
@@ -372,7 +375,7 @@ class PublishAndComplianceRegressionTest {
                 102L, 10L, 2, "DDL_CHANGE", null, 1L, "MYSQL",
                 "dw_test", "dwd_t1", "测试表", "NORMAL", "", "", "hash-v2",
                 "admin", LocalDateTime.now(), List.of());
-        when(modelingService.getVersion(1L, 10L, 2)).thenReturn(ver2);
+        when(modelingService.getVersion(1L, 1L, 10L, 2)).thenReturn(ver2);
         when(modelingService.findTableIdentity(1L, 1L, 10L)).thenReturn(new ModelTableIdentity(10L, 1L, "MYSQL", "dw_test", "dwd_t1"));
         CanonicalTableSchema livePartial = new CanonicalTableSchema("dwd_t1", "InnoDB", "utf8mb4", "utf8mb4_0900_ai_ci", "",
                 List.of(

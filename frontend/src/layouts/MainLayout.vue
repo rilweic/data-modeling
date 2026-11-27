@@ -37,6 +37,10 @@ async function handleLogout() {
   router.replace('/login')
 }
 
+async function handleWorkspaceChange(wsId: number) {
+  await auth.switchWorkspace(wsId)
+}
+
 function readCollapsed(): boolean {
   try {
     return localStorage.getItem('dm-sider-collapsed') === '1'
@@ -109,6 +113,20 @@ const menuGroups = computed(() => [
         <span v-if="title" class="page-title">{{ title }}</span>
       </div>
       <div class="tools">
+        <el-select
+          v-if="auth.workspaces.length > 0"
+          :model-value="auth.activeWorkspaceId"
+          size="small"
+          style="width: 196px"
+          @change="handleWorkspaceChange"
+        >
+          <el-option
+            v-for="ws in auth.workspaces"
+            :key="ws.id"
+            :label="`${ws.name} (${ws.code})`"
+            :value="ws.id"
+          />
+        </el-select>
         <span class="env-pill">MySQL 8.0</span>
         <el-dropdown trigger="click">
           <span class="user">
@@ -144,7 +162,7 @@ const menuGroups = computed(() => [
         </el-menu>
       </aside>
       <main class="content">
-        <router-view />
+        <router-view :key="auth.activeWorkspaceId" />
       </main>
     </div>
   </div>

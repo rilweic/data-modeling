@@ -232,7 +232,7 @@ public class DataElementService {
             throw new DomainException(HttpStatus.NOT_FOUND, "DataElement draft not found: " + dataElementId);
         }
         String frozenDraftKey = StandardApprovalBinder.freezeDataElementDraftKey(dataElementId, draftRow);
-        boolean policyRequired = environmentService.getApprovalConfig(ctx.tenantId(), RoleGuard.DEFAULT_WORKSPACE_ID)
+        boolean policyRequired = environmentService.getApprovalConfig(ctx.tenantId(), ctx.workspaceId())
                 .requireStandardApproval();
         governanceService.verifyAndConsumeStandardApproval(
                 ctx.tenantId(), "DATA_ELEMENT", dataElementId, frozenDraftKey, policyRequired);

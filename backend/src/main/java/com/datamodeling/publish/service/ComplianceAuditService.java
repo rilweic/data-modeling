@@ -72,7 +72,7 @@ public class ComplianceAuditService {
     }
 
     public ComplianceReportView runComplianceAudit(RequestContext ctx, long workspaceId, long modelTableId, long environmentId) {
-        List<ModelVersionSnapshot> versions = modelingService.listVersions(ctx.tenantId(), modelTableId);
+        List<ModelVersionSnapshot> versions = modelingService.listVersions(ctx.tenantId(), workspaceId, modelTableId);
         if (versions.isEmpty()) {
             throw new DomainException(HttpStatus.BAD_REQUEST, "请先发布至少一个模型版本再执行落标稽核");
         }
@@ -129,7 +129,7 @@ public class ComplianceAuditService {
             }
             ModelVersionSnapshot deployedSnap = envDeploy.deployedVersionNo() == latest.versionNo()
                     ? latest
-                    : modelingService.getVersion(ctx.tenantId(), modelTableId, envDeploy.deployedVersionNo());
+                    : modelingService.getVersion(ctx.tenantId(), workspaceId, modelTableId, envDeploy.deployedVersionNo());
             PubPublishPlanEntity plan = planMapper.findDeployedPlan(ctx.tenantId(), workspaceId, modelTableId,
                     environmentId, envDeploy.deploymentRevision());
             if (plan != null) {

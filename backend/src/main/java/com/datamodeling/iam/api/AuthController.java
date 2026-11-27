@@ -1,6 +1,7 @@
 package com.datamodeling.iam.api;
 
 import com.datamodeling.common.GlobalExceptionHandler.DomainException;
+import com.datamodeling.common.RequestContext;
 import com.datamodeling.iam.service.AuthService;
 import com.datamodeling.iam.service.AuthService.LoginResult;
 import com.datamodeling.iam.service.AuthService.UserInfo;
@@ -30,8 +31,13 @@ public class AuthController {
     @GetMapping("/me")
     public UserInfo me(HttpServletRequest request) {
         String token = extractBearerToken(request);
-        return authService.resolveToken(token)
+        UserInfo base = authService.resolveToken(token)
                 .orElseThrow(() -> new DomainException(HttpStatus.UNAUTHORIZED, "未登录或会话已过期"));
+        Object effectiveRole = request.getAttribute(RequestContext.ATTR_ROLE_CODE);
+        if (effectiveRole instanceof String role && !role.isBlank()) {
+            return new UserInfo(base.id(), base.tenantId(), base.username(), base.displayName(), role);
+        }
+        return base;
     }
 
     @PostMapping("/logout")

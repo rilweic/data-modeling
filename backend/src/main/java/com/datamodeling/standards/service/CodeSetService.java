@@ -172,7 +172,7 @@ public class CodeSetService {
             throw new DomainException(HttpStatus.NOT_FOUND, "CodeSet draft not found for id: " + codeSetId);
         }
         String frozenDraftKey = StandardApprovalBinder.freezeCodeSetDraftKey(codeSetId, draftRow);
-        boolean policyRequired = environmentService.getApprovalConfig(ctx.tenantId(), RoleGuard.DEFAULT_WORKSPACE_ID)
+        boolean policyRequired = environmentService.getApprovalConfig(ctx.tenantId(), ctx.workspaceId())
                 .requireStandardApproval();
         governanceService.verifyAndConsumeStandardApproval(
                 ctx.tenantId(), "CODE_SET", codeSetId, frozenDraftKey, policyRequired);

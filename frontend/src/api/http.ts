@@ -1,4 +1,5 @@
 const TOKEN_KEY = 'dm_auth_token'
+const WORKSPACE_KEY = 'dm_workspace_id'
 
 export function getAuthToken(): string | null {
   try {
@@ -17,10 +18,29 @@ export function setAuthToken(token: string | null) {
   }
 }
 
+export function getActiveWorkspaceId(): number {
+  try {
+    const raw = localStorage.getItem(WORKSPACE_KEY)
+    const parsed = raw ? Number(raw) : NaN
+    return Number.isInteger(parsed) && parsed > 0 ? parsed : 1
+  } catch {
+    return 1
+  }
+}
+
+export function setActiveWorkspaceId(workspaceId: number) {
+  try {
+    localStorage.setItem(WORKSPACE_KEY, String(workspaceId))
+  } catch {
+    // ignore
+  }
+}
+
 export async function apiRequest<T>(url: string, options?: RequestInit): Promise<T> {
   const token = getAuthToken()
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
+    'X-Workspace-Id': String(getActiveWorkspaceId()),
     ...((options?.headers as Record<string, string>) || {}),
   }
   if (token) {
@@ -53,7 +73,9 @@ export async function apiRequest<T>(url: string, options?: RequestInit): Promise
 
 export async function apiUpload<T>(url: string, formData: FormData): Promise<T> {
   const token = getAuthToken()
-  const headers: Record<string, string> = {}
+  const headers: Record<string, string> = {
+    'X-Workspace-Id': String(getActiveWorkspaceId()),
+  }
   if (token) {
     headers['Authorization'] = `Bearer ${token}`
   }
@@ -81,7 +103,9 @@ export async function apiUpload<T>(url: string, formData: FormData): Promise<T> 
 
 export async function apiDownload(url: string, fallbackFilename: string): Promise<void> {
   const token = getAuthToken()
-  const headers: Record<string, string> = {}
+  const headers: Record<string, string> = {
+    'X-Workspace-Id': String(getActiveWorkspaceId()),
+  }
   if (token) {
     headers['Authorization'] = `Bearer ${token}`
   }

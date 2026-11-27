@@ -185,7 +185,18 @@ public class EnvironmentService {
     public EnvironmentView getEnvironment(long tenantId, long environmentId) {
         EnvEnvironmentEntity e = environmentMapper.selectOne(Wrappers.<EnvEnvironmentEntity>lambdaQuery()
                 .eq(EnvEnvironmentEntity::getTenantId, tenantId)
-                .eq(EnvEnvironmentEntity::getWorkspaceId, RoleGuard.DEFAULT_WORKSPACE_ID)
+                .eq(EnvEnvironmentEntity::getId, environmentId)
+                .last("LIMIT 1"));
+        if (e == null) {
+            throw new DomainException(HttpStatus.NOT_FOUND, "逻辑环境不存在: " + environmentId);
+        }
+        return toEnvironmentView(e);
+    }
+
+    public EnvironmentView getEnvironment(long tenantId, long workspaceId, long environmentId) {
+        EnvEnvironmentEntity e = environmentMapper.selectOne(Wrappers.<EnvEnvironmentEntity>lambdaQuery()
+                .eq(EnvEnvironmentEntity::getTenantId, tenantId)
+                .eq(EnvEnvironmentEntity::getWorkspaceId, workspaceId)
                 .eq(EnvEnvironmentEntity::getId, environmentId)
                 .last("LIMIT 1"));
         if (e == null) {

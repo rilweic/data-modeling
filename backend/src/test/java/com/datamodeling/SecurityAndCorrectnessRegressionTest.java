@@ -11,6 +11,7 @@ import com.datamodeling.engine.spi.CanonicalTableSchema.IndexColumn;
 import com.datamodeling.engine.spi.EngineDialect.*;
 import com.datamodeling.iam.service.EnvironmentService;
 import com.datamodeling.iam.service.GovernanceAndUserService;
+import com.datamodeling.iam.service.WorkspaceService;
 import com.datamodeling.modeling.service.ModelingService;
 import com.datamodeling.modeling.service.ModelingService.ModelColumnInput;
 import com.datamodeling.modeling.service.ModelingService.ModelDraftView;
@@ -41,6 +42,9 @@ class SecurityAndCorrectnessRegressionTest {
 
     @Autowired
     private DataElementService dataElementService;
+
+    @Autowired
+    private WorkspaceService workspaceService;
 
     @Autowired
     private ModelingService modelingService;
@@ -257,5 +261,57 @@ class SecurityAndCorrectnessRegressionTest {
             if (l.afterJson() != null) assertThat(l.afterJson()).isEqualTo("[只读访客已脱敏]");
             if (l.reason() != null) assertThat(l.reason()).isEqualTo("[只读访客已脱敏]");
         });
+    }
+
+    @Test
+    void multiWorkspaceRbacEnforcesPerWorkspaceRolesAndDataIsolation() {
+        RequestContext tenantAdmin = new RequestContext(1L, 1L, "admin", RoleGuard.TENANT_ADMIN);
+
+        // 1. Create a second workspace -> automatically seeds default DEV/PROD environments & DW layers
+        var ws2 = workspaceService.createWorkspace(tenantAdmin, "dw_fin_test", "财务数仓测试空间");
+        assertThat(ws2.id()).isGreaterThan(1L);
+        var ws2Layers = modelingService.listLayers(1L, ws2.id());
+        assertThat(ws2Layers).extracting(ModelingService.LayerView::code).contains("ODS", "DWD", "DIM");
+        var ws2Envs = envService.listEnvironments(1L, ws2.id());
+        assertThat(ws2Envs).extracting(EnvironmentService.EnvironmentView::envCode).contains("DEV", "PROD");
+
+        // 2. Create a user in ws1 as DW_DEVELOPER -> has access to ws1, DENIED in ws2 until explicitly granted
+        governanceService.createUser(tenantAdmin, "multi_ws_dev", "跨空间开发", "Secret123!", RoleGuard.DW_DEVELOPER);
+        assertThat(workspaceService.resolveEffectiveRole(1L, "multi_ws_dev", RoleGuard.DW_DEVELOPER, 1L))
+                .isEqualTo(RoleGuard.DW_DEVELOPER);
+        assertThatThrownBy(() -> workspaceService.resolveEffectiveRole(1L, "multi_ws_dev", RoleGuard.DW_DEVELOPER, ws2.id()))
+                .isInstanceOf(DomainException.class)
+                .hasMessageContaining("无权访问工作空间");
+
+        // 3. Grant user WORKSPACE_ADMIN in ws2 -> effective role differs by workspace (DW_DEVELOPER in ws1, WORKSPACE_ADMIN in ws2)
+        workspaceService.assignWorkspaceMemberRole(tenantAdmin, ws2.id(), "multi_ws_dev", RoleGuard.WORKSPACE_ADMIN);
+        assertThat(workspaceService.resolveEffectiveRole(1L, "multi_ws_dev", RoleGuard.DW_DEVELOPER, ws2.id()))
+                .isEqualTo(RoleGuard.WORKSPACE_ADMIN);
+        assertThat(workspaceService.listAccessibleWorkspaces(1L, "multi_ws_dev", RoleGuard.DW_DEVELOPER))
+                .extracting(WorkspaceService.WorkspaceView::id)
+                .containsExactlyInAnyOrder(1L, ws2.id());
+
+        // 4. Create a model table in ws2 -> visible & publishable in ws2, invisible in ws1 (strict workspace isolation)
+        long ws2OdsLayerId = ws2Layers.stream().filter(l -> "ODS".equals(l.code())).findFirst().orElseThrow().id();
+        RequestContext ws2AdminCtx = new RequestContext(1L, ws2.id(), "multi_ws_dev", RoleGuard.WORKSPACE_ADMIN);
+        ModelColumnInput pk = new ModelColumnInput(1, "id", "主键", "bigint", null, null,
+                false, false, true, true, "NONE", null, false, "", "主键", null, null, null, "");
+        ModelDraftView ws2Draft = modelingService.createModelTable(
+                ws2AdminCtx, ws2.id(), null, ws2OdsLayerId, "dw_fin", "ods_fin_ledger", "财务台账",
+                "NORMAL", "", "", List.of(pk));
+        var ws2Ver = modelingService.publishVersion(ws2AdminCtx, ws2Draft.modelTableId());
+        assertThat(ws2Ver.versionNo()).isEqualTo(1);
+
+        assertThat(modelingService.listModelTables(1L, ws2.id())).extracting(ModelingService.ModelTableSummary::id)
+                .contains(ws2Draft.modelTableId());
+        assertThat(modelingService.listModelTables(1L, 1L)).extracting(ModelingService.ModelTableSummary::id)
+                .doesNotContain(ws2Draft.modelTableId());
+        assertThatThrownBy(() -> modelingService.getDraft(1L, 1L, ws2Draft.modelTableId()))
+                .isInstanceOf(DomainException.class);
+
+        // 5. Removing user from ws2 revokes access immediately
+        workspaceService.removeWorkspaceMember(tenantAdmin, ws2.id(), "multi_ws_dev");
+        assertThatThrownBy(() -> workspaceService.resolveEffectiveRole(1L, "multi_ws_dev", RoleGuard.DW_DEVELOPER, ws2.id()))
+                .isInstanceOf(DomainException.class);
     }
 }

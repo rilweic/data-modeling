@@ -72,7 +72,23 @@ public class DeploymentPointerService {
             String newSchemaHash,
             long publishPlanId
     ) {
-        ModelTableIdentity tbl = modelingService.findTableIdentity(tenantId, RoleGuard.DEFAULT_WORKSPACE_ID, modelTableId);
+        return tryAdvancePointer(tenantId, RoleGuard.DEFAULT_WORKSPACE_ID, modelTableId, environmentId,
+                expectedBaseRevision, expectedMappingVersion, newModelVersionNo, newSchemaHash, publishPlanId);
+    }
+
+    @Transactional
+    public boolean tryAdvancePointer(
+            long tenantId,
+            long workspaceId,
+            long modelTableId,
+            long environmentId,
+            int expectedBaseRevision,
+            int expectedMappingVersion,
+            int newModelVersionNo,
+            String newSchemaHash,
+            long publishPlanId
+    ) {
+        ModelTableIdentity tbl = modelingService.findTableIdentity(tenantId, workspaceId, modelTableId);
         if (tbl == null) {
             return false;
         }
