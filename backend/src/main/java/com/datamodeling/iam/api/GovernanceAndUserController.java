@@ -50,10 +50,12 @@ public class GovernanceAndUserController {
     @GetMapping("/approvals")
     public List<ApprovalView> listApprovals(HttpServletRequest req,
                                             @RequestParam(required = false) Long workspaceId,
-                                            @RequestParam(required = false) String status) {
+                                            @RequestParam(required = false) String status,
+                                            @RequestParam(required = false) Integer page,
+                                            @RequestParam(required = false) Integer size) {
         RequestContext ctx = RequestContext.from(req);
         RoleGuard.requireMatchingWorkspace(ctx, workspaceId);
-        return service.listApprovals(ctx, ctx.workspaceId(), status);
+        return service.listApprovals(ctx, ctx.workspaceId(), status, page, size);
     }
 
     @GetMapping("/approvals/config")
@@ -104,10 +106,13 @@ public class GovernanceAndUserController {
     }
 
     @GetMapping("/audit/logs")
-    public List<AuditLogView> listAuditLogs(HttpServletRequest req, @RequestParam(required = false) Long workspaceId) {
+    public List<AuditLogView> listAuditLogs(HttpServletRequest req,
+                                            @RequestParam(required = false) Long workspaceId,
+                                            @RequestParam(required = false) Integer page,
+                                            @RequestParam(required = false) Integer size) {
         RequestContext ctx = RequestContext.from(req);
         RoleGuard.requireMatchingWorkspace(ctx, workspaceId);
-        return service.listAuditLogs(ctx, ctx.workspaceId());
+        return service.listAuditLogs(ctx, ctx.workspaceId(), page, size);
     }
 
     @GetMapping("/iam/users")

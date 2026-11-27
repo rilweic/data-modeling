@@ -5,6 +5,7 @@ import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.datamodeling.common.AuditAndOutboxWriter;
 import com.datamodeling.common.GlobalExceptionHandler.DomainException;
+import com.datamodeling.common.QueryBounds;
 import com.datamodeling.common.RequestContext;
 import com.datamodeling.common.RoleGuard;
 import com.datamodeling.common.model.entity.SysAuditLogEntity;
@@ -84,6 +85,12 @@ public class GovernanceAndUserService {
     ) {}
 
     public List<ApprovalView> listApprovals(RequestContext ctx, long workspaceId, String status) {
+        return listApprovals(ctx, workspaceId, status, 1, QueryBounds.DEFAULT_LOG_PAGE_SIZE);
+    }
+
+    public List<ApprovalView> listApprovals(RequestContext ctx, long workspaceId, String status, Integer page, Integer size) {
+        int safePage = QueryBounds.clampPage(page);
+        int safeSize = QueryBounds.clampSize(size, QueryBounds.DEFAULT_LOG_PAGE_SIZE, QueryBounds.MAX_PAGE_SIZE);
         boolean isTenantAdmin = RoleGuard.TENANT_ADMIN.equalsIgnoreCase(ctx.roleCode());
         boolean isStandardAdmin = RoleGuard.STANDARD_ADMIN.equalsIgnoreCase(ctx.roleCode());
 
@@ -106,7 +113,7 @@ public class GovernanceAndUserService {
             qw.eq(SysApprovalRequestEntity::getWorkspaceId, workspaceId);
         }
 
-        return approvalMapper.selectPage(Page.of(1, 100, false), qw).getRecords().stream()
+        return approvalMapper.selectPage(Page.of(safePage, safeSize, false), qw).getRecords().stream()
                 .map(this::toApprovalView)
                 .toList();
     }
@@ -317,6 +324,12 @@ public class GovernanceAndUserService {
     }
 
     public List<AuditLogView> listAuditLogs(RequestContext ctx, long workspaceId) {
+        return listAuditLogs(ctx, workspaceId, 1, QueryBounds.DEFAULT_LOG_PAGE_SIZE);
+    }
+
+    public List<AuditLogView> listAuditLogs(RequestContext ctx, long workspaceId, Integer page, Integer size) {
+        int safePage = QueryBounds.clampPage(page);
+        int safeSize = QueryBounds.clampSize(size, QueryBounds.DEFAULT_LOG_PAGE_SIZE, QueryBounds.MAX_PAGE_SIZE);
         boolean isTenantAdmin = RoleGuard.TENANT_ADMIN.equalsIgnoreCase(ctx.roleCode());
         boolean isStandardAdmin = RoleGuard.STANDARD_ADMIN.equalsIgnoreCase(ctx.roleCode());
         boolean isViewer = RoleGuard.VIEWER.equalsIgnoreCase(ctx.roleCode());
@@ -324,7 +337,7 @@ public class GovernanceAndUserService {
         Long wsFilter = (!isTenantAdmin && !isStandardAdmin) ? workspaceId : null;
         List<String> resourceFilter = isStandardAdmin ? STANDARD_RESOURCE_TYPES : null;
 
-        return auditWriter.listRecentAuditLogs(ctx.tenantId(), wsFilter, resourceFilter, 100).stream()
+        return auditWriter.listRecentAuditLogs(ctx.tenantId(), wsFilter, resourceFilter, safePage, safeSize).stream()
                 .map(e -> {
                     String actor = e.getActorId();
                     String before = e.getBeforeJson();

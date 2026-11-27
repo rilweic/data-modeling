@@ -314,12 +314,14 @@ class MybatisPlusMigrationVerificationTest {
         userMapper.delete(Wrappers.<IamUserEntity>lambdaQuery()
                 .eq(IamUserEntity::getTenantId, 1L)
                 .eq(IamUserEntity::getUsername, "admin"));
-        new AuthService(userMapper, sessionMapper, "").seedDefaultAdmin();
+        org.springframework.mock.env.MockEnvironment devEnv = new org.springframework.mock.env.MockEnvironment();
+        devEnv.setActiveProfiles("test");
+        new AuthService(userMapper, sessionMapper, "", devEnv).seedDefaultAdmin();
         assertThat(userMapper.selectCount(Wrappers.<IamUserEntity>lambdaQuery()
                 .eq(IamUserEntity::getTenantId, 1L)
                 .eq(IamUserEntity::getUsername, "admin"))).isEqualTo(0L);
 
-        new AuthService(userMapper, sessionMapper, "Controlled#Admin99").seedDefaultAdmin();
+        new AuthService(userMapper, sessionMapper, "Controlled#Admin99", devEnv).seedDefaultAdmin();
         assertThat(authService.login("admin", "Controlled#Admin99").token()).isNotBlank();
     }
 

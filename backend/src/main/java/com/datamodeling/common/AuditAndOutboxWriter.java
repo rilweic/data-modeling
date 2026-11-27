@@ -59,12 +59,18 @@ public class AuditAndOutboxWriter {
     }
 
     public List<SysAuditLogEntity> listRecentAuditLogs(long tenantId, Long workspaceId, List<String> resourceTypes, int limit) {
+        return listRecentAuditLogs(tenantId, workspaceId, resourceTypes, 1, limit);
+    }
+
+    public List<SysAuditLogEntity> listRecentAuditLogs(long tenantId, Long workspaceId, List<String> resourceTypes, int page, int size) {
+        int safePage = QueryBounds.clampPage(page);
+        int safeSize = QueryBounds.clampSize(size, QueryBounds.DEFAULT_LOG_PAGE_SIZE, QueryBounds.MAX_PAGE_SIZE);
         LambdaQueryWrapper<SysAuditLogEntity> qw = Wrappers.<SysAuditLogEntity>lambdaQuery()
                 .eq(SysAuditLogEntity::getTenantId, tenantId)
                 .eq(workspaceId != null, SysAuditLogEntity::getWorkspaceId, workspaceId)
                 .in(resourceTypes != null && !resourceTypes.isEmpty(), SysAuditLogEntity::getResourceType, resourceTypes)
                 .orderByDesc(SysAuditLogEntity::getId);
-        return auditLogMapper.selectPage(Page.of(1, limit, false), qw).getRecords();
+        return auditLogMapper.selectPage(Page.of(safePage, safeSize, false), qw).getRecords();
     }
 
     private String toJson(Object obj) {

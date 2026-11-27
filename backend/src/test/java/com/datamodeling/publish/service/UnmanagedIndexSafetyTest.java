@@ -83,10 +83,31 @@ class UnmanagedIndexSafetyTest {
     void secretCipherRejectsFallbackInStrictModeAndSupportsKeyRotation() {
         String devKey = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=";
         String prodKey = "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVowMTIzNDU=";
+        String weakZeroKey = java.util.Base64.getEncoder().encodeToString(new byte[32]);
 
         assertThatThrownBy(() -> new SecretCipher(devKey, "", "v1", true))
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("内置默认");
+
+        assertThatThrownBy(() -> new SecretCipher(weakZeroKey, "", "v1", true))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("熵值过低");
+
+        assertThat(com.datamodeling.common.QueryBounds.clampPage(null)).isEqualTo(1);
+        assertThat(com.datamodeling.common.QueryBounds.clampPage(-3)).isEqualTo(1);
+        assertThat(com.datamodeling.common.QueryBounds.clampSize(500, 50, 200)).isEqualTo(200);
+        assertThat(com.datamodeling.common.QueryBounds.clampSize(null, 50, 200)).isEqualTo(50);
+
+        // AuthService production fail-fast when no active admin exists and DM_INIT_ADMIN_PASSWORD is missing or weak
+        com.datamodeling.iam.mapper.IamUserMapper userMapper = org.mockito.Mockito.mock(com.datamodeling.iam.mapper.IamUserMapper.class);
+        com.datamodeling.iam.mapper.IamSessionMapper sessionMapper = org.mockito.Mockito.mock(com.datamodeling.iam.mapper.IamSessionMapper.class);
+        org.mockito.Mockito.when(userMapper.selectCount(org.mockito.ArgumentMatchers.any())).thenReturn(0L);
+        assertThatThrownBy(() -> new com.datamodeling.iam.service.AuthService(userMapper, sessionMapper, "").seedDefaultAdmin())
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("DM_INIT_ADMIN_PASSWORD");
+        assertThatThrownBy(() -> new com.datamodeling.iam.service.AuthService(userMapper, sessionMapper, "short123").seedDefaultAdmin())
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("12 位");
 
         SecretCipher oldCipher = new SecretCipher(devKey, "", "v1", false);
         String oldEncrypted = oldCipher.encrypt("s3cr3t-pwd");

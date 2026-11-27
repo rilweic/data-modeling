@@ -73,10 +73,13 @@ public class PublishAndAuditController {
     }
 
     @GetMapping("/publish/batches")
-    public List<PublishBatchView> listBatches(HttpServletRequest req, @RequestParam(required = false) Long workspaceId) {
+    public List<PublishBatchView> listBatches(HttpServletRequest req,
+                                              @RequestParam(required = false) Long workspaceId,
+                                              @RequestParam(required = false) Integer page,
+                                              @RequestParam(required = false) Integer size) {
         RequestContext ctx = RequestContext.from(req);
         RoleGuard.requireMatchingWorkspace(ctx, workspaceId);
-        return service.listBatches(ctx.tenantId(), ctx.workspaceId());
+        return service.listBatches(ctx.tenantId(), ctx.workspaceId(), page, size);
     }
 
     @PostMapping("/publish/batches/commit")
@@ -123,10 +126,13 @@ public class PublishAndAuditController {
     }
 
     @GetMapping("/publish/plans")
-    public List<PublishPlanView> listPlans(HttpServletRequest req, @RequestParam(required = false) Long workspaceId) {
+    public List<PublishPlanView> listPlans(HttpServletRequest req,
+                                           @RequestParam(required = false) Long workspaceId,
+                                           @RequestParam(required = false) Integer page,
+                                           @RequestParam(required = false) Integer size) {
         RequestContext ctx = RequestContext.from(req);
         RoleGuard.requireMatchingWorkspace(ctx, workspaceId);
-        return service.listPublishPlans(ctx.tenantId(), ctx.workspaceId());
+        return service.listPublishPlans(ctx.tenantId(), ctx.workspaceId(), page, size);
     }
 
     @PostMapping("/publish/plans")
@@ -234,10 +240,13 @@ public class PublishAndAuditController {
     }
 
     @GetMapping("/audit/reports")
-    public List<ComplianceReportView> listReports(HttpServletRequest req, @RequestParam(required = false) Long workspaceId) {
+    public List<ComplianceReportView> listReports(HttpServletRequest req,
+                                                  @RequestParam(required = false) Long workspaceId,
+                                                  @RequestParam(required = false) Integer page,
+                                                  @RequestParam(required = false) Integer size) {
         RequestContext ctx = RequestContext.from(req);
         RoleGuard.requireMatchingWorkspace(ctx, workspaceId);
-        return complianceAuditService.listComplianceReports(ctx.tenantId(), ctx.workspaceId());
+        return complianceAuditService.listComplianceReports(ctx.tenantId(), ctx.workspaceId(), page, size);
     }
 
     @PostMapping("/audit/reports/run")

@@ -10,7 +10,10 @@ import com.datamodeling.iam.model.entity.IamUserEntity;
 import jakarta.annotation.PostConstruct;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.core.env.Environment;
+import org.springframework.core.env.Profiles;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 
@@ -32,16 +35,24 @@ public class AuthService {
     private final IamUserMapper userMapper;
     private final IamSessionMapper sessionMapper;
     private final String bootstrapAdminPassword;
+    private final Environment environment;
     private final SecureRandom secureRandom = new SecureRandom();
 
+    @Autowired
     public AuthService(
             IamUserMapper userMapper,
             IamSessionMapper sessionMapper,
-            @Value("${datamodeling.bootstrap.admin-password:}") String bootstrapAdminPassword
+            @Value("${datamodeling.bootstrap.admin-password:}") String bootstrapAdminPassword,
+            Environment environment
     ) {
         this.userMapper = userMapper;
         this.sessionMapper = sessionMapper;
         this.bootstrapAdminPassword = bootstrapAdminPassword;
+        this.environment = environment;
+    }
+
+    public AuthService(IamUserMapper userMapper, IamSessionMapper sessionMapper, String bootstrapAdminPassword) {
+        this(userMapper, sessionMapper, bootstrapAdminPassword, null);
     }
 
     public record UserInfo(long id, long tenantId, String username, String displayName, String roleCode) {}
@@ -50,17 +61,30 @@ public class AuthService {
     /**
      * Initializes an admin user only if none exists and a controlled bootstrap password
      * is explicitly provided via DM_INIT_ADMIN_PASSWORD (never generates or logs plaintext passwords).
+     * In production (non-dev/test profiles), fails fast if no active TENANT_ADMIN exists and
+     * DM_INIT_ADMIN_PASSWORD is missing or weak.
      */
     @PostConstruct
     public void seedDefaultAdmin() {
-        Long count = userMapper.selectCount(Wrappers.<IamUserEntity>lambdaQuery()
+        boolean isDevOrTest = environment != null && environment.acceptsProfiles(Profiles.of("dev", "test"));
+        Long adminCount = userMapper.selectCount(Wrappers.<IamUserEntity>lambdaQuery()
                 .eq(IamUserEntity::getTenantId, 1L)
-                .eq(IamUserEntity::getUsername, "admin"));
-        if (count == null || count == 0L) {
+                .eq(IamUserEntity::getRoleCode, "TENANT_ADMIN")
+                .eq(IamUserEntity::getStatus, "ACTIVE"));
+        if (adminCount == null || adminCount == 0L) {
             if (bootstrapAdminPassword == null || bootstrapAdminPassword.isBlank()) {
+                if (!isDevOrTest) {
+                    throw new IllegalStateException(
+                            "生产环境尚未初始化任何活跃 TENANT_ADMIN 账号，且未配置环境变量 DM_INIT_ADMIN_PASSWORD；"
+                                    + "请通过受控密钥渠道注入至少 12 位强初始密码后重启");
+                }
                 log.warn("Bootstrap 'admin' account not found and DM_INIT_ADMIN_PASSWORD is not configured; "
-                        + "skipping automatic admin creation. Inject DM_INIT_ADMIN_PASSWORD via a controlled secret channel.");
+                        + "skipping automatic admin creation (dev/test mode).");
                 return;
+            }
+            if (!isDevOrTest && bootstrapAdminPassword.length() < 12) {
+                throw new IllegalStateException(
+                        "生产环境初始管理员密码 DM_INIT_ADMIN_PASSWORD 长度不得少于 12 位");
             }
             String hash = hashPassword(bootstrapAdminPassword);
             userMapper.insertIgnoreBootstrapAdmin(hash);

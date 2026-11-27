@@ -3,6 +3,7 @@ package com.datamodeling.publish.service;
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.datamodeling.common.GlobalExceptionHandler.DomainException;
+import com.datamodeling.common.QueryBounds;
 import com.datamodeling.common.RequestContext;
 import com.datamodeling.engine.mysql.Mysql8JdbcIntrospector;
 import com.datamodeling.engine.mysql.Mysql8JdbcIntrospector.IntrospectResult;
@@ -204,8 +205,14 @@ public class ComplianceAuditService {
     }
 
     public List<ComplianceReportView> listComplianceReports(long tenantId, long workspaceId) {
+        return listComplianceReports(tenantId, workspaceId, 1, QueryBounds.DEFAULT_PAGE_SIZE);
+    }
+
+    public List<ComplianceReportView> listComplianceReports(long tenantId, long workspaceId, Integer page, Integer size) {
+        int safePage = QueryBounds.clampPage(page);
+        int safeSize = QueryBounds.clampSize(size, QueryBounds.DEFAULT_PAGE_SIZE, QueryBounds.MAX_PAGE_SIZE);
         List<AudComplianceReportEntity> records = complianceReportMapper.selectPage(
-                Page.of(1, 50, false),
+                Page.of(safePage, safeSize, false),
                 Wrappers.<AudComplianceReportEntity>lambdaQuery()
                         .eq(AudComplianceReportEntity::getTenantId, tenantId)
                         .eq(AudComplianceReportEntity::getWorkspaceId, workspaceId)

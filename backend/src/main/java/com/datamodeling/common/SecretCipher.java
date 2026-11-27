@@ -56,16 +56,26 @@ public class SecretCipher {
         if (isFallback) {
             log.warn("Using built-in development fallback AES master key (dev/test mode only). In production, MUST inject DM_MASTER_KEY_BASE64.");
         }
-        this.keySpec = decodeKeySpec(effectiveKey, "master-key-base64");
+        this.keySpec = decodeKeySpec(effectiveKey, "master-key-base64", rejectFallback);
         this.previousKeySpec = (previousMasterKeyBase64 == null || previousMasterKeyBase64.isBlank())
-                ? null : decodeKeySpec(previousMasterKeyBase64, "previous-master-key-base64");
+                ? null : decodeKeySpec(previousMasterKeyBase64, "previous-master-key-base64", false);
         this.keyVersion = keyVersion;
     }
 
-    private static SecretKeySpec decodeKeySpec(String base64, String label) {
+    private static SecretKeySpec decodeKeySpec(String base64, String label, boolean enforceEntropy) {
         byte[] raw = Base64.getDecoder().decode(base64);
         if (raw.length != 32) {
             throw new IllegalArgumentException(label + " must decode to 32 bytes for AES-256-GCM");
+        }
+        if (enforceEntropy) {
+            java.util.Set<Byte> distinct = new java.util.HashSet<>();
+            for (byte b : raw) {
+                distinct.add(b);
+            }
+            if (distinct.size() < 8) {
+                throw new IllegalStateException(
+                        label + " 熵值过低（弱密钥），生产环境请使用随机生成的 32 字节强密钥");
+            }
         }
         return new SecretKeySpec(raw, "AES");
     }
