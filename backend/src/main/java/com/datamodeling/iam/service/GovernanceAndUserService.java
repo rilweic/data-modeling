@@ -1,32 +1,49 @@
 package com.datamodeling.iam.service;
 
+import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.baomidou.mybatisplus.core.toolkit.Wrappers;
+import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.datamodeling.common.AuditAndOutboxWriter;
 import com.datamodeling.common.GlobalExceptionHandler.DomainException;
 import com.datamodeling.common.RequestContext;
+import com.datamodeling.common.RoleGuard;
+import com.datamodeling.common.model.entity.SysAuditLogEntity;
+import com.datamodeling.iam.mapper.IamUserMapper;
+import com.datamodeling.iam.mapper.SysApprovalRequestMapper;
+import com.datamodeling.iam.model.entity.IamUserEntity;
+import com.datamodeling.iam.model.entity.SysApprovalRequestEntity;
 import org.springframework.http.HttpStatus;
-import org.springframework.jdbc.core.JdbcTemplate;
-import org.springframework.jdbc.support.GeneratedKeyHolder;
-import org.springframework.jdbc.support.KeyHolder;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
-import java.sql.PreparedStatement;
-import java.sql.Statement;
-import java.sql.Timestamp;
 import java.time.LocalDateTime;
 import java.util.List;
 
 @Service
 public class GovernanceAndUserService {
 
-    private final JdbcTemplate jdbcTemplate;
+    private static final List<String> STANDARD_RESOURCE_TYPES = List.of(
+            "WORD_ROOT", "CODE_SET", "DATA_ELEMENT", "CLASSIFICATION"
+    );
+
+    private final SysApprovalRequestMapper approvalMapper;
+    private final IamUserMapper userMapper;
     private final AuthService authService;
     private final AuditAndOutboxWriter auditWriter;
+    private final List<ApprovalTargetBinder> targetBinders;
 
-    public GovernanceAndUserService(JdbcTemplate jdbcTemplate, AuthService authService, AuditAndOutboxWriter auditWriter) {
-        this.jdbcTemplate = jdbcTemplate;
+    public GovernanceAndUserService(
+            SysApprovalRequestMapper approvalMapper,
+            IamUserMapper userMapper,
+            AuthService authService,
+            AuditAndOutboxWriter auditWriter,
+            List<ApprovalTargetBinder> targetBinders
+    ) {
+        this.approvalMapper = approvalMapper;
+        this.userMapper = userMapper;
         this.authService = authService;
         this.auditWriter = auditWriter;
+        this.targetBinders = targetBinders == null ? List.of() : targetBinders;
     }
 
     public record ApprovalView(
@@ -63,116 +80,234 @@ public class GovernanceAndUserService {
             LocalDateTime createdAt
     ) {}
 
-    public List<ApprovalView> listApprovals(long tenantId, String status) {
-        if (status != null && !status.isBlank()) {
-            return jdbcTemplate.query("""
-                    SELECT id, resource_type, resource_id, title, status, requester_id, approver_id,
-                           decision_comment, created_at, decided_at
-                    FROM sys_approval_request WHERE tenant_id = ? AND status = ? ORDER BY id DESC LIMIT 100
-                    """, this::mapApproval, tenantId, status);
+    public List<ApprovalView> listApprovals(RequestContext ctx, long workspaceId, String status) {
+        boolean isTenantAdmin = RoleGuard.TENANT_ADMIN.equalsIgnoreCase(ctx.roleCode());
+        boolean isStandardAdmin = RoleGuard.STANDARD_ADMIN.equalsIgnoreCase(ctx.roleCode());
+
+        LambdaQueryWrapper<SysApprovalRequestEntity> qw = Wrappers.<SysApprovalRequestEntity>lambdaQuery()
+                .eq(SysApprovalRequestEntity::getTenantId, ctx.tenantId())
+                .eq(status != null && !status.isBlank(), SysApprovalRequestEntity::getStatus, status)
+                .orderByDesc(SysApprovalRequestEntity::getId);
+
+        if (isTenantAdmin) {
+            // Tenant admin sees active workspace approvals + tenant-level standard approvals (never other workspaces)
+            qw.and(w -> w.eq(SysApprovalRequestEntity::getWorkspaceId, workspaceId)
+                    .or(s -> s.isNull(SysApprovalRequestEntity::getWorkspaceId)
+                            .in(SysApprovalRequestEntity::getResourceType, STANDARD_RESOURCE_TYPES)));
+        } else if (isStandardAdmin) {
+            // Standard admin sees ONLY tenant-level standard approvals
+            qw.isNull(SysApprovalRequestEntity::getWorkspaceId)
+                    .in(SysApprovalRequestEntity::getResourceType, STANDARD_RESOURCE_TYPES);
+        } else {
+            // Workspace-scoped roles & VIEWER see ONLY approvals belonging to their workspace
+            qw.eq(SysApprovalRequestEntity::getWorkspaceId, workspaceId);
         }
-        return jdbcTemplate.query("""
-                SELECT id, resource_type, resource_id, title, status, requester_id, approver_id,
-                       decision_comment, created_at, decided_at
-                FROM sys_approval_request WHERE tenant_id = ? ORDER BY id DESC LIMIT 100
-                """, this::mapApproval, tenantId);
+
+        return approvalMapper.selectPage(Page.of(1, 100, false), qw).getRecords().stream()
+                .map(this::toApprovalView)
+                .toList();
+    }
+
+    public String findApprovalStatus(long tenantId, long approvalId) {
+        SysApprovalRequestEntity req = approvalMapper.selectOne(Wrappers.<SysApprovalRequestEntity>lambdaQuery()
+                .select(SysApprovalRequestEntity::getStatus)
+                .eq(SysApprovalRequestEntity::getTenantId, tenantId)
+                .eq(SysApprovalRequestEntity::getId, approvalId)
+                .last("LIMIT 1"));
+        return req == null ? null : req.getStatus();
+    }
+
+    public void verifyAndConsumeStandardApproval(
+            long tenantId, String resourceType, long standardId, String expectedFrozenKey, boolean policyRequired
+    ) {
+        String exactId = String.valueOf(standardId);
+        String prefixLike = exactId + "@%";
+        SysApprovalRequestEntity latest = approvalMapper.selectLatestForStandardForUpdate(
+                tenantId, resourceType, exactId, prefixLike);
+
+        if (latest == null || "CONSUMED".equalsIgnoreCase(latest.getStatus())) {
+            if (policyRequired) {
+                throw new DomainException(HttpStatus.FORBIDDEN,
+                        "当前已开启数据标准发布审批门禁，" + resourceType + " #" + standardId + " 当前草稿版本尚未审批通过，禁止发布");
+            }
+            return;
+        }
+        if ("PENDING".equalsIgnoreCase(latest.getStatus()) || "REJECTED".equalsIgnoreCase(latest.getStatus())) {
+            throw new DomainException(HttpStatus.FORBIDDEN,
+                    resourceType + " #" + standardId + " 存在未通过的审批单（状态：" + latest.getStatus() + "），禁止发布新版本");
+        }
+        if ("APPROVED".equalsIgnoreCase(latest.getStatus())) {
+            if (!expectedFrozenKey.equals(latest.getResourceId())) {
+                throw new DomainException(HttpStatus.FORBIDDEN,
+                        resourceType + " #" + standardId + " 草稿在审批通过后已发生变更（审批冻结版本不匹配），请重新发起审批后再发布");
+            }
+            int consumed = approvalMapper.consumeApprovedRequest(tenantId, latest.getId());
+            if (consumed != 1) {
+                throw new DomainException(HttpStatus.CONFLICT,
+                        resourceType + " #" + standardId + " 审批单已被消费或状态已变更，请重新发起审批");
+            }
+            return;
+        }
+        throw new DomainException(HttpStatus.FORBIDDEN,
+                resourceType + " #" + standardId + " 审批状态异常（" + latest.getStatus() + "），禁止发布");
     }
 
     @Transactional
     public ApprovalView createApproval(RequestContext ctx, Long workspaceId, String resourceType, String resourceId, String title) {
-        KeyHolder kh = new GeneratedKeyHolder();
-        jdbcTemplate.update(conn -> {
-            PreparedStatement ps = conn.prepareStatement("""
-                    INSERT INTO sys_approval_request
-                      (tenant_id, workspace_id, resource_type, resource_id, title, status, requester_id)
-                    VALUES (?, ?, ?, ?, ?, 'PENDING', ?)
-                    """, Statement.RETURN_GENERATED_KEYS);
-            ps.setLong(1, ctx.tenantId());
-            if (workspaceId == null) ps.setNull(2, java.sql.Types.BIGINT); else ps.setLong(2, workspaceId);
-            ps.setString(3, resourceType);
-            ps.setString(4, resourceId);
-            ps.setString(5, title);
-            ps.setString(6, ctx.actorId());
-            return ps;
-        }, kh);
-        long id = kh.getKey().longValue();
-        return listApprovals(ctx.tenantId(), null).stream().filter(a -> a.id() == id).findFirst().orElseThrow();
+        String normType = resourceType == null ? "" : resourceType.trim().toUpperCase();
+        boolean isStandardResource = STANDARD_RESOURCE_TYPES.contains(normType);
+        Long effectiveWorkspaceId = isStandardResource ? null : RoleGuard.DEFAULT_WORKSPACE_ID;
+        String effectiveResourceId = resourceId == null ? "" : resourceId.trim();
+
+        // Pre-insert hook acquires domain row locks FIRST (consistent lock ordering) and freezes draft revision if applicable
+        for (ApprovalTargetBinder binder : targetBinders) {
+            if (binder.supports(normType)) {
+                String frozen = binder.prepareBeforeCreate(ctx.tenantId(), RoleGuard.DEFAULT_WORKSPACE_ID, normType, effectiveResourceId);
+                if (frozen != null && !frozen.isBlank()) {
+                    effectiveResourceId = frozen;
+                }
+            }
+        }
+
+        SysApprovalRequestEntity entity = new SysApprovalRequestEntity();
+        entity.setTenantId(ctx.tenantId());
+        entity.setWorkspaceId(effectiveWorkspaceId);
+        entity.setResourceType(normType);
+        entity.setResourceId(effectiveResourceId);
+        entity.setTitle(title);
+        entity.setStatus("PENDING");
+        entity.setRequesterId(ctx.actorId());
+        approvalMapper.insert(entity);
+
+        long id = entity.getId();
+        for (ApprovalTargetBinder binder : targetBinders) {
+            if (binder.supports(normType)) {
+                binder.bindOnCreate(ctx.tenantId(), RoleGuard.DEFAULT_WORKSPACE_ID, normType, effectiveResourceId, id, ctx.actorId());
+            }
+        }
+        return getApproval(ctx.tenantId(), id);
     }
 
     @Transactional
     public ApprovalView decideApproval(RequestContext ctx, long approvalId, boolean approve, String comment) {
+        SysApprovalRequestEntity req = approvalMapper.selectOne(Wrappers.<SysApprovalRequestEntity>lambdaQuery()
+                .eq(SysApprovalRequestEntity::getTenantId, ctx.tenantId())
+                .eq(SysApprovalRequestEntity::getId, approvalId)
+                .and(w -> w.isNull(SysApprovalRequestEntity::getWorkspaceId)
+                        .or()
+                        .eq(SysApprovalRequestEntity::getWorkspaceId, RoleGuard.DEFAULT_WORKSPACE_ID))
+                .last("LIMIT 1"));
+        if (req == null) {
+            throw new DomainException(HttpStatus.NOT_FOUND, "审批单不存在或不属于当前工作空间");
+        }
+        String resourceType = req.getResourceType();
+        enforceApprovalDecisionRole(ctx, resourceType);
+
         String nextStatus = approve ? "APPROVED" : "REJECTED";
-        int updated = jdbcTemplate.update("""
-                UPDATE sys_approval_request
-                SET status = ?, approver_id = ?, decision_comment = ?, decided_at = CURRENT_TIMESTAMP(3)
-                WHERE tenant_id = ? AND id = ? AND status = 'PENDING'
-                """, nextStatus, ctx.actorId(), comment, ctx.tenantId(), approvalId);
+        int updated = approvalMapper.decidePendingApproval(
+                ctx.tenantId(), RoleGuard.DEFAULT_WORKSPACE_ID, approvalId, nextStatus, ctx.actorId(), comment);
         if (updated == 0) {
             throw new DomainException(HttpStatus.CONFLICT, "审批单不存在或已被处理");
         }
+        for (ApprovalTargetBinder binder : targetBinders) {
+            if (binder.supports(resourceType)) {
+                binder.onDecided(ctx.tenantId(), RoleGuard.DEFAULT_WORKSPACE_ID, approvalId, approve, ctx.actorId());
+            }
+        }
         auditWriter.recordAudit(ctx.tenantId(), null, ctx.actorId(), "DECIDE_APPROVAL",
                 "APPROVAL", String.valueOf(approvalId), "PENDING", nextStatus, comment);
-        return listApprovals(ctx.tenantId(), null).stream().filter(a -> a.id() == approvalId).findFirst().orElseThrow();
+        return getApproval(ctx.tenantId(), approvalId);
     }
 
-    public List<AuditLogView> listAuditLogs(long tenantId) {
-        return jdbcTemplate.query("""
-                SELECT id, actor_id, action, resource_type, resource_id, before_json, after_json, reason, created_at
-                FROM sys_audit_log WHERE tenant_id = ? ORDER BY id DESC LIMIT 100
-                """, (rs, r) -> {
-            Timestamp ts = rs.getTimestamp("created_at");
-            return new AuditLogView(
-                    rs.getLong("id"), rs.getString("actor_id"), rs.getString("action"),
-                    rs.getString("resource_type"), rs.getString("resource_id"),
-                    rs.getString("before_json"), rs.getString("after_json"),
-                    rs.getString("reason"), ts == null ? null : ts.toLocalDateTime()
-            );
-        }, tenantId);
+    private void enforceApprovalDecisionRole(RequestContext ctx, String resourceType) {
+        String rt = resourceType == null ? "" : resourceType.trim().toUpperCase();
+        switch (rt) {
+            case "WORD_ROOT", "CODE_SET", "DATA_ELEMENT", "CLASSIFICATION" ->
+                    RoleGuard.requireAny(ctx, RoleGuard.TENANT_ADMIN, RoleGuard.STANDARD_ADMIN);
+            default ->
+                    // PUBLISH_PLAN, PUBLISH_BATCH, MODEL_TABLE, etc. MUST be decided by TENANT_ADMIN or WORKSPACE_ADMIN
+                    RoleGuard.requireAny(ctx, RoleGuard.TENANT_ADMIN, RoleGuard.WORKSPACE_ADMIN);
+        }
+    }
+
+    private ApprovalView getApproval(long tenantId, long approvalId) {
+        SysApprovalRequestEntity e = approvalMapper.selectOne(Wrappers.<SysApprovalRequestEntity>lambdaQuery()
+                .eq(SysApprovalRequestEntity::getTenantId, tenantId)
+                .eq(SysApprovalRequestEntity::getId, approvalId)
+                .last("LIMIT 1"));
+        if (e == null) {
+            throw new DomainException(HttpStatus.NOT_FOUND, "审批单不存在: " + approvalId);
+        }
+        return toApprovalView(e);
+    }
+
+    public List<AuditLogView> listAuditLogs(RequestContext ctx, long workspaceId) {
+        boolean isTenantAdmin = RoleGuard.TENANT_ADMIN.equalsIgnoreCase(ctx.roleCode());
+        boolean isStandardAdmin = RoleGuard.STANDARD_ADMIN.equalsIgnoreCase(ctx.roleCode());
+        boolean isViewer = RoleGuard.VIEWER.equalsIgnoreCase(ctx.roleCode());
+
+        Long wsFilter = (!isTenantAdmin && !isStandardAdmin) ? workspaceId : null;
+        List<String> resourceFilter = isStandardAdmin ? STANDARD_RESOURCE_TYPES : null;
+
+        return auditWriter.listRecentAuditLogs(ctx.tenantId(), wsFilter, resourceFilter, 100).stream()
+                .map(e -> {
+                    String actor = e.getActorId();
+                    String before = e.getBeforeJson();
+                    String after = e.getAfterJson();
+                    String reason = e.getReason();
+                    if (isViewer) {
+                        actor = maskActor(actor);
+                        before = (before != null && !before.isBlank()) ? "[只读访客已脱敏]" : null;
+                        after = (after != null && !after.isBlank()) ? "[只读访客已脱敏]" : null;
+                        reason = (reason != null && !reason.isBlank()) ? "[只读访客已脱敏]" : null;
+                    }
+                    return new AuditLogView(
+                            e.getId(), actor, e.getAction(), e.getResourceType(), e.getResourceId(),
+                            before, after, reason, e.getCreatedAt());
+                })
+                .toList();
+    }
+
+    private static String maskActor(String actor) {
+        if (actor == null || actor.isBlank()) return "-";
+        if (actor.length() <= 2) return actor.charAt(0) + "***";
+        return actor.substring(0, 2) + "***";
     }
 
     public List<UserSummaryView> listUsers(long tenantId) {
-        return jdbcTemplate.query("""
-                SELECT id, username, display_name, role_code, status, created_at
-                FROM iam_user WHERE tenant_id = ? ORDER BY id ASC
-                """, (rs, r) -> {
-            Timestamp ts = rs.getTimestamp("created_at");
-            return new UserSummaryView(
-                    rs.getLong("id"), rs.getString("username"), rs.getString("display_name"),
-                    rs.getString("role_code"), rs.getString("status"), ts == null ? null : ts.toLocalDateTime()
-            );
-        }, tenantId);
+        return userMapper.selectList(Wrappers.<IamUserEntity>lambdaQuery()
+                .eq(IamUserEntity::getTenantId, tenantId)
+                .orderByAsc(IamUserEntity::getId))
+                .stream()
+                .map(u -> new UserSummaryView(
+                        u.getId(), u.getUsername(), u.getDisplayName(),
+                        u.getRoleCode(), u.getStatus(), u.getCreatedAt()))
+                .toList();
     }
 
     @Transactional
     public UserSummaryView createUser(RequestContext ctx, String username, String displayName, String rawPassword, String roleCode) {
         String hash = authService.hashPassword(rawPassword);
-        KeyHolder kh = new GeneratedKeyHolder();
-        jdbcTemplate.update(conn -> {
-            PreparedStatement ps = conn.prepareStatement("""
-                    INSERT INTO iam_user (tenant_id, username, display_name, password_hash, role_code, status)
-                    VALUES (?, ?, ?, ?, ?, 'ACTIVE')
-                    """, Statement.RETURN_GENERATED_KEYS);
-            ps.setLong(1, ctx.tenantId());
-            ps.setString(2, username.trim());
-            ps.setString(3, displayName.trim());
-            ps.setString(4, hash);
-            ps.setString(5, roleCode.trim());
-            return ps;
-        }, kh);
-        long id = kh.getKey().longValue();
+        IamUserEntity entity = new IamUserEntity();
+        entity.setTenantId(ctx.tenantId());
+        entity.setUsername(username.trim());
+        entity.setDisplayName(displayName.trim());
+        entity.setPasswordHash(hash);
+        entity.setRoleCode(roleCode.trim());
+        entity.setStatus("ACTIVE");
+        userMapper.insert(entity);
+
+        long id = entity.getId();
         auditWriter.recordAudit(ctx.tenantId(), null, ctx.actorId(), "CREATE_USER",
                 "USER", String.valueOf(id), null, username.trim() + " (" + roleCode + ")", null);
         return listUsers(ctx.tenantId()).stream().filter(u -> u.id() == id).findFirst().orElseThrow();
     }
 
-    private ApprovalView mapApproval(java.sql.ResultSet rs, int r) throws java.sql.SQLException {
-        Timestamp ct = rs.getTimestamp("created_at");
-        Timestamp dt = rs.getTimestamp("decided_at");
+    private ApprovalView toApprovalView(SysApprovalRequestEntity e) {
         return new ApprovalView(
-                rs.getLong("id"), rs.getString("resource_type"), rs.getString("resource_id"),
-                rs.getString("title"), rs.getString("status"), rs.getString("requester_id"),
-                rs.getString("approver_id"), rs.getString("decision_comment"),
-                ct == null ? null : ct.toLocalDateTime(), dt == null ? null : dt.toLocalDateTime()
+                e.getId(), e.getResourceType(), e.getResourceId(), e.getTitle(),
+                e.getStatus(), e.getRequesterId(), e.getApproverId(),
+                e.getDecisionComment(), e.getCreatedAt(), e.getDecidedAt()
         );
     }
 }

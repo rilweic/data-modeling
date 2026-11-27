@@ -107,7 +107,7 @@ onMounted(load)
           <el-select v-model="form.roleCode" style="width: 100%">
             <el-option value="TENANT_ADMIN" label="租户管理员" />
             <el-option value="STANDARD_ADMIN" label="标准管理员" />
-            <el-option value="WORKSPACE_ADMIN" label="架构师 / 空间管理员" />
+            <el-option value="WORKSPACE_ADMIN" label="架构师 / 工作空间管理员" />
             <el-option value="DW_DEVELOPER" label="数仓开发" />
             <el-option value="VIEWER" label="只读访客" />
           </el-select>

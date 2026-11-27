@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.datamodeling.standards.mapper.StdDataElementMapper">
+
+    <select id="listDataElementSummaries"
+            resultType="com.datamodeling.standards.mapper.StdDataElementMapper$DataElementSummaryRow">
+        SELECT e.id, e.tenant_id, e.subject_area_id, e.code, e.cn_name, e.en_name,
+               e.latest_version, e.current_classification_id, e.status,
+               d.lock_version AS draft_lock_version,
+               CASE
+                 WHEN e.latest_version = 0 THEN 1
+                 WHEN d.id IS NULL THEN 0
+                 WHEN NOT (
+                   d.cn_name &lt;=&gt; v.cn_name
+                   AND d.en_name &lt;=&gt; v.en_name
+                   AND d.logical_type &lt;=&gt; v.logical_type
+                   AND d.length_val &lt;=&gt; v.length_val
+                   AND d.scale_val &lt;=&gt; v.scale_val
+                   AND d.nullable_default &lt;=&gt; v.nullable_default
+                   AND d.default_value &lt;=&gt; v.default_value
+                   AND d.code_set_id &lt;=&gt; v.code_set_id
+                   AND d.classification_id &lt;=&gt; v.classification_id
+                   AND d.subject_area_id &lt;=&gt; v.subject_area_id
+                 ) THEN 1
+                 ELSE 0
+               END AS draft_modified
+        FROM std_data_element e
+        LEFT JOIN std_data_element_draft d ON d.data_element_id = e.id
+        LEFT JOIN std_data_element_version v ON v.data_element_id = e.id AND v.version_no = e.latest_version
+        WHERE e.tenant_id = #{tenantId}
+        <if test="likeKeyword != null and likeKeyword != ''">
+            AND (e.code LIKE #{likeKeyword} OR e.cn_name LIKE #{likeKeyword} OR e.en_name LIKE #{likeKeyword})
+        </if>
+        ORDER BY e.id DESC
+    </select>
+
+    <select id="selectHeaderForUpdate"
+            resultType="com.datamodeling.standards.model.entity.StdDataElementEntity">
+        SELECT id, status, latest_version
+        FROM std_data_element
+        WHERE tenant_id = #{tenantId} AND id = #{dataElementId}
+        FOR UPDATE
+    </select>
+
+    <update id="deprecateDataElement">
+        UPDATE std_data_element
+        SET status = 'DEPRECATED',
+            deprecated_at = CURRENT_TIMESTAMP(3),
+            updated_by = #{updatedBy}
+        WHERE tenant_id = #{tenantId} AND id = #{dataElementId}
+    </update>
+
+</mapper>

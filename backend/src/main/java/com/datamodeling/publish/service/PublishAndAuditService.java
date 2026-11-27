@@ -1,8 +1,10 @@
 package com.datamodeling.publish.service;
 
+import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import com.datamodeling.common.AuditAndOutboxWriter;
 import com.datamodeling.common.GlobalExceptionHandler.DomainException;
 import com.datamodeling.common.RequestContext;
+import com.datamodeling.common.RoleGuard;
 import com.datamodeling.engine.mysql.Mysql8Dialect;
 import com.datamodeling.engine.mysql.Mysql8JdbcIntrospector;
 import com.datamodeling.engine.mysql.Mysql8JdbcIntrospector.IntrospectResult;
@@ -14,25 +16,31 @@ import com.datamodeling.iam.service.EnvironmentService;
 import com.datamodeling.iam.service.EnvironmentService.DatasourceWithSecret;
 import com.datamodeling.iam.service.EnvironmentService.DbMappingView;
 import com.datamodeling.iam.service.EnvironmentService.EnvironmentView;
+import com.datamodeling.iam.service.GovernanceAndUserService;
 import com.datamodeling.modeling.service.ModelingService;
-import com.datamodeling.modeling.service.ModelingService.LayerView;
-import com.datamodeling.modeling.service.ModelingService.ModelColumnInput;
+import com.datamodeling.modeling.service.ModelingService.ModelTableIdentity;
 import com.datamodeling.modeling.service.ModelingService.ModelVersionSnapshot;
 import com.datamodeling.publish.domain.PublishStateMachine;
 import com.datamodeling.publish.domain.PublishStateMachine.*;
+import com.datamodeling.publish.mapper.PubBatchMapper;
+import com.datamodeling.publish.mapper.PubEnvDeploymentMapper;
+import com.datamodeling.publish.mapper.PubLiveSnapshotMapper;
+import com.datamodeling.publish.mapper.PubPublishPlanMapper;
+import com.datamodeling.publish.mapper.PubPublishStatementMapper;
+import com.datamodeling.publish.model.entity.PubBatchEntity;
+import com.datamodeling.publish.model.entity.PubEnvDeploymentEntity;
+import com.datamodeling.publish.model.entity.PubLiveSnapshotEntity;
+import com.datamodeling.publish.model.entity.PubPublishPlanEntity;
+import com.datamodeling.publish.model.entity.PubPublishStatementEntity;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.springframework.http.HttpStatus;
-import org.springframework.jdbc.core.JdbcTemplate;
-import org.springframework.jdbc.support.GeneratedKeyHolder;
-import org.springframework.jdbc.support.KeyHolder;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.math.BigDecimal;
-import java.math.RoundingMode;
-import java.sql.PreparedStatement;
-import java.sql.Statement;
-import java.sql.Timestamp;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.*;
@@ -41,34 +49,55 @@ import java.util.stream.Collectors;
 @Service
 public class PublishAndAuditService {
 
-    private final JdbcTemplate jdbcTemplate;
+    private final PubBatchMapper batchMapper;
+    private final PubPublishPlanMapper publishPlanMapper;
+    private final PubPublishStatementMapper publishStatementMapper;
+    private final PubLiveSnapshotMapper liveSnapshotMapper;
+    private final PubEnvDeploymentMapper envDeploymentMapper;
     private final ModelingService modelingService;
     private final EnvironmentService envService;
+    private final GovernanceAndUserService governanceService;
     private final Mysql8Dialect mysql8Dialect;
     private final Mysql8JdbcIntrospector introspector;
     private final DeploymentPointerService deploymentPointerService;
     private final AuditAndOutboxWriter auditWriter;
     private final ObjectMapper objectMapper;
+    private final TransactionTemplate verifyTransaction;
+    private final TransactionTemplate createItemTransaction;
     private final PublishStateMachine stateMachine = new PublishStateMachine();
 
     public PublishAndAuditService(
-            JdbcTemplate jdbcTemplate,
+            PubBatchMapper batchMapper,
+            PubPublishPlanMapper publishPlanMapper,
+            PubPublishStatementMapper publishStatementMapper,
+            PubLiveSnapshotMapper liveSnapshotMapper,
+            PubEnvDeploymentMapper envDeploymentMapper,
             ModelingService modelingService,
             EnvironmentService envService,
+            GovernanceAndUserService governanceService,
             Mysql8Dialect mysql8Dialect,
             Mysql8JdbcIntrospector introspector,
             DeploymentPointerService deploymentPointerService,
             AuditAndOutboxWriter auditWriter,
-            ObjectMapper objectMapper
+            ObjectMapper objectMapper,
+            PlatformTransactionManager transactionManager
     ) {
-        this.jdbcTemplate = jdbcTemplate;
+        this.batchMapper = batchMapper;
+        this.publishPlanMapper = publishPlanMapper;
+        this.publishStatementMapper = publishStatementMapper;
+        this.liveSnapshotMapper = liveSnapshotMapper;
+        this.envDeploymentMapper = envDeploymentMapper;
         this.modelingService = modelingService;
         this.envService = envService;
+        this.governanceService = governanceService;
         this.mysql8Dialect = mysql8Dialect;
         this.introspector = introspector;
         this.deploymentPointerService = deploymentPointerService;
         this.auditWriter = auditWriter;
         this.objectMapper = objectMapper;
+        this.verifyTransaction = new TransactionTemplate(transactionManager);
+        this.createItemTransaction = new TransactionTemplate(transactionManager);
+        this.createItemTransaction.setPropagationBehavior(TransactionDefinition.PROPAGATION_NESTED);
     }
 
     public record PublishStatementView(int seqNo, String ddlSql, String dataRisk, String runtimeImpact, String status) {}
@@ -183,6 +212,8 @@ public class PublishAndAuditService {
             String remark,
             String overallStatus,
             int totalPlans,
+            int approvalCount,
+            int executingCount,
             int succeededCount,
             int pendingVerifyCount,
             int failedCount,
@@ -229,6 +260,7 @@ public class PublishAndAuditService {
         }
         var tableMap = modelingService.listModelTables(ctx.tenantId(), workspaceId).stream()
                 .collect(Collectors.toMap(ModelingService.ModelTableSummary::id, t -> t));
+        boolean approvalRequired = isApprovalRequiredByPolicy(ctx.tenantId(), workspaceId, env.envCode(), env.controlMode());
         var mappings = envService.listDbMappings(ctx.tenantId(), workspaceId);
         var deployMap = listDeployments(ctx.tenantId(), workspaceId).stream()
                 .filter(d -> d.environmentId() == environmentId)
@@ -269,7 +301,8 @@ public class PublishAndAuditService {
                     continue;
                 }
                 DbMappingView mapping = mappings.stream()
-                        .filter(m -> m.environmentId() == environmentId && m.logicalDbName().equals(ver.logicalDbName()))
+                        .filter(m -> m.environmentId() == environmentId && m.engineType().equalsIgnoreCase(ver.engineType())
+                                && m.logicalDbName().equals(ver.logicalDbName()))
                         .findFirst()
                         .orElse(null);
                 if (mapping == null) {
@@ -281,7 +314,7 @@ public class PublishAndAuditService {
                             List.of()));
                     continue;
                 }
-                DatasourceWithSecret ds = envService.loadDatasourceSecret(ctx.tenantId(), mapping.datasourceId());
+                DatasourceWithSecret ds = envService.loadDatasourceSecret(ctx.tenantId(), workspaceId, mapping.datasourceId());
                 String targetKey = mysql8Dialect.normalizeTargetKey(
                         mapping.physicalSchema(), null, ver.tableName(), ds.caseSensitivityMode());
 
@@ -297,6 +330,7 @@ public class PublishAndAuditService {
                     continue;
                 }
 
+                ensureNoUnmanagedIndexes(live);
                 CanonicalTableSchema targetSchema = modelingService.toCanonicalSchema(ver.tableName(), ver.dbComment(), ver.columns());
                 DiffPlan diff = mysql8Dialect.planDiff(mapping.physicalSchema(), live.schema(), targetSchema);
                 if (diff.statements().isEmpty()) {
@@ -315,7 +349,7 @@ public class PublishAndAuditService {
                 else safeCnt++;
 
                 List<PublishStatementView> stmtViews = diff.statements().stream()
-                        .map(s -> new PublishStatementView(s.seqNo(), s.ddlSql(), s.dataRisk().name(), s.runtimeImpact().name(), "PREVIEW"))
+                        .map(s -> new PublishStatementView(s.seqNo(), approvalRequired ? "" : s.ddlSql(), s.dataRisk().name(), s.runtimeImpact().name(), "PREVIEW"))
                         .toList();
 
                 out.add(new MaterializePreviewItem(
@@ -349,22 +383,24 @@ public class PublishAndAuditService {
             int modelVersionNo, long environmentId, boolean skipIfNoDiff,
             Long batchId, String execMode
     ) {
+        modelingService.requireTableInWorkspace(ctx.tenantId(), workspaceId, modelTableId);
         ModelVersionSnapshot ver = modelingService.getVersion(ctx.tenantId(), modelTableId, modelVersionNo);
         if (!"MYSQL".equalsIgnoreCase(ver.engineType())) {
             throw new DomainException(HttpStatus.NOT_IMPLEMENTED,
                     "当前版本仅开放 MySQL 8.0 的真实采集与物化闭环，引擎 [" + ver.engineType() + "] 尚未接入端到端物化");
         }
         DbMappingView mapping = envService.listDbMappings(ctx.tenantId(), workspaceId).stream()
-                .filter(m -> m.environmentId() == environmentId && m.logicalDbName().equals(ver.logicalDbName()))
+                .filter(m -> m.environmentId() == environmentId && m.engineType().equalsIgnoreCase(ver.engineType())
+                        && m.logicalDbName().equals(ver.logicalDbName()))
                 .findFirst()
                 .orElseThrow(() -> new DomainException(HttpStatus.BAD_REQUEST,
                         "当前环境未配置逻辑库 [" + ver.logicalDbName() + "] 的物理数据源映射，请先到「数据源与环境」配置"));
 
-        DatasourceWithSecret ds = envService.loadDatasourceSecret(ctx.tenantId(), mapping.datasourceId());
+        DatasourceWithSecret ds = envService.loadDatasourceSecret(ctx.tenantId(), workspaceId, mapping.datasourceId());
         String targetKey = mysql8Dialect.normalizeTargetKey(mapping.physicalSchema(), null, ver.tableName(), ds.caseSensitivityMode());
 
-        // Single-owner check on physical target
-        enforceSingleOwner(ctx, ds.physicalInstanceId(), targetKey, modelTableId, environmentId);
+        // Single-owner check on physical target via ModelingService
+        modelingService.claimOrVerifyTargetOwner(ctx, ds.physicalInstanceId(), targetKey, modelTableId, environmentId);
 
         // Live MySQL 8.0 introspection
         IntrospectResult live = introspector.introspectTable(
@@ -377,6 +413,7 @@ public class PublishAndAuditService {
                     "无法采集目标表结构 (INTROSPECTION_UNKNOWN)，已阻断生成物化单：" + live.errorMessage());
         }
 
+        ensureNoUnmanagedIndexes(live);
         CanonicalTableSchema targetSchema = modelingService.toCanonicalSchema(ver.tableName(), ver.dbComment(), ver.columns());
         DiffPlan diff = mysql8Dialect.planDiff(mapping.physicalSchema(), live.schema(), targetSchema);
 
@@ -387,52 +424,67 @@ public class PublishAndAuditService {
         EnvDeploymentState currentDeploy = deploymentPointerService.load(ctx.tenantId(), modelTableId, environmentId);
         int baseRevision = currentDeploy == null ? 0 : currentDeploy.deploymentRevision();
 
-        KeyHolder kh = new GeneratedKeyHolder();
-        jdbcTemplate.update(conn -> {
-            PreparedStatement ps = conn.prepareStatement("""
-                    INSERT INTO pub_publish_plan
-                      (tenant_id, workspace_id, batch_id, plan_type, model_table_id, model_version_no, environment_id,
-                       env_mapping_version, base_deployment_revision, physical_instance_id, datasource_id,
-                       canonical_target_key, baseline_snapshot_id, baseline_schema_hash, target_schema_hash,
-                       max_data_risk, max_runtime_impact, exec_mode, status, created_by, updated_by)
-                    VALUES (?, ?, ?, 'NORMAL', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'READY', ?, ?)
-                    """, Statement.RETURN_GENERATED_KEYS);
-            ps.setLong(1, ctx.tenantId());
-            ps.setLong(2, workspaceId);
-            if (batchId == null) ps.setNull(3, java.sql.Types.BIGINT);
-            else ps.setLong(3, batchId);
-            ps.setLong(4, modelTableId);
-            ps.setInt(5, modelVersionNo);
-            ps.setLong(6, environmentId);
-            ps.setInt(7, mapping.mappingVersion());
-            ps.setInt(8, baseRevision);
-            ps.setLong(9, ds.physicalInstanceId());
-            ps.setLong(10, ds.id());
-            ps.setString(11, targetKey);
-            ps.setLong(12, snapshotId);
-            ps.setString(13, live.schemaHash());
-            ps.setString(14, ver.canonicalSchemaHash());
-            ps.setString(15, diff.maxDataRisk().name());
-            ps.setString(16, diff.maxRuntimeImpact().name());
-            ps.setString(17, execMode != null ? execMode : "EXPORT_MANUAL");
-            ps.setString(18, ctx.actorId());
-            ps.setString(19, ctx.actorId());
-            return ps;
-        }, kh);
+        EnvironmentView env = envService.getEnvironment(ctx.tenantId(), environmentId);
+        boolean approvalRequired = isApprovalRequiredByPolicy(ctx.tenantId(), workspaceId, env.envCode(), env.controlMode());
+        String initialStatus = approvalRequired ? "PENDING_APPROVAL" : "READY";
 
-        long planId = kh.getKey().longValue();
+        PubPublishPlanEntity planEntity = new PubPublishPlanEntity();
+        planEntity.setTenantId(ctx.tenantId());
+        planEntity.setWorkspaceId(workspaceId);
+        planEntity.setBatchId(batchId);
+        planEntity.setPlanType("NORMAL");
+        planEntity.setModelTableId(modelTableId);
+        planEntity.setModelVersionNo(modelVersionNo);
+        planEntity.setEnvironmentId(environmentId);
+        planEntity.setEnvMappingVersion(mapping.mappingVersion());
+        planEntity.setBaseDeploymentRevision(baseRevision);
+        planEntity.setPhysicalInstanceId(ds.physicalInstanceId());
+        planEntity.setDatasourceId(ds.id());
+        planEntity.setCanonicalTargetKey(targetKey);
+        planEntity.setBaselineSnapshotId(snapshotId);
+        planEntity.setBaselineSchemaHash(live.schemaHash());
+        planEntity.setTargetSchemaHash(ver.canonicalSchemaHash());
+        planEntity.setMaxDataRisk(diff.maxDataRisk().name());
+        planEntity.setMaxRuntimeImpact(diff.maxRuntimeImpact().name());
+        planEntity.setExecMode(execMode != null ? execMode : "EXPORT_MANUAL");
+        planEntity.setStatus(initialStatus);
+        planEntity.setCreatedBy(ctx.actorId());
+        planEntity.setUpdatedBy(ctx.actorId());
+        publishPlanMapper.insert(planEntity);
+
+        long planId = planEntity.getId();
         for (DdlStatement stmt : diff.statements()) {
-            jdbcTemplate.update("""
-                    INSERT INTO pub_publish_statement
-                      (tenant_id, publish_plan_id, seq_no, ddl_sql, data_risk, runtime_impact, status)
-                    VALUES (?, ?, ?, ?, ?, ?, 'PENDING')
-                    """, ctx.tenantId(), planId, stmt.seqNo(), stmt.ddlSql(),
-                    stmt.dataRisk().name(), stmt.runtimeImpact().name());
+            PubPublishStatementEntity st = new PubPublishStatementEntity();
+            st.setTenantId(ctx.tenantId());
+            st.setPublishPlanId(planId);
+            st.setSeqNo(stmt.seqNo());
+            st.setDdlSql(stmt.ddlSql());
+            st.setDataRisk(stmt.dataRisk().name());
+            st.setRuntimeImpact(stmt.runtimeImpact().name());
+            st.setStatus("PENDING");
+            publishStatementMapper.insert(st);
         }
 
         auditWriter.recordAudit(ctx.tenantId(), workspaceId, ctx.actorId(), "CREATE_PUBLISH_PLAN",
                 "PUBLISH_PLAN", String.valueOf(planId), null, targetKey + " v" + modelVersionNo, null);
         return Optional.of(getPublishPlan(ctx.tenantId(), planId));
+    }
+
+    static void ensureNoUnmanagedIndexes(IntrospectResult live) {
+        if (live == null) return;
+        if (live.unmanagedIndexes() != null && !live.unmanagedIndexes().isEmpty()) {
+            throw new DomainException(HttpStatus.CONFLICT,
+                    "目标表存在非受管索引（" + String.join("、", live.unmanagedIndexes())
+                            + "），已阻止生成可能连带破坏索引的物化单");
+        }
+        ensureNoUnmanagedIndexes(live.schema());
+    }
+
+    static void ensureNoUnmanagedIndexes(CanonicalTableSchema live) {
+        if (live != null && live.secondaryIndexes() != null && !live.secondaryIndexes().isEmpty()) {
+            throw new DomainException(HttpStatus.CONFLICT,
+                    "目标表存在二级索引，当前模型尚不支持管理索引，已阻止生成可能删除索引的发布单");
+        }
     }
 
     public BatchCreationOutput createBatchAndPlans(
@@ -447,27 +499,23 @@ public class PublishAndAuditService {
 
         // Create batch row first so plans attach to it; delete if 0 plans created
         String tempBatchNo = "MAT-TMP-" + UUID.randomUUID().toString().substring(0, 8);
-        KeyHolder kh = new GeneratedKeyHolder();
-        jdbcTemplate.update(conn -> {
-            PreparedStatement ps = conn.prepareStatement("""
-                    INSERT INTO pub_batch
-                      (tenant_id, workspace_id, batch_no, environment_id, exec_mode, remark, created_by, updated_by)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                    """, Statement.RETURN_GENERATED_KEYS);
-            ps.setLong(1, ctx.tenantId());
-            ps.setLong(2, workspaceId);
-            ps.setString(3, tempBatchNo);
-            ps.setLong(4, environmentId);
-            ps.setString(5, execMode);
-            ps.setString(6, remark == null || remark.isBlank() ? null : remark.trim());
-            ps.setString(7, ctx.actorId());
-            ps.setString(8, ctx.actorId());
-            return ps;
-        }, kh);
-        long batchId = kh.getKey().longValue();
+        PubBatchEntity batchEntity = new PubBatchEntity();
+        batchEntity.setTenantId(ctx.tenantId());
+        batchEntity.setWorkspaceId(workspaceId);
+        batchEntity.setBatchNo(tempBatchNo);
+        batchEntity.setEnvironmentId(environmentId);
+        batchEntity.setExecMode(execMode);
+        batchEntity.setRemark(remark == null || remark.isBlank() ? null : remark.trim());
+        batchEntity.setCreatedBy(ctx.actorId());
+        batchEntity.setUpdatedBy(ctx.actorId());
+        batchMapper.insert(batchEntity);
+
+        long batchId = batchEntity.getId();
         String finalBatchNo = "MAT-" + LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMdd"))
                 + "-" + String.format("%04d", batchId);
-        jdbcTemplate.update("UPDATE pub_batch SET batch_no = ? WHERE id = ?", finalBatchNo, batchId);
+        batchMapper.update(null, Wrappers.<PubBatchEntity>lambdaUpdate()
+                .set(PubBatchEntity::getBatchNo, finalBatchNo)
+                .eq(PubBatchEntity::getId, batchId));
 
         List<PublishPlanView> created = new ArrayList<>();
         List<String> skippedTables = new ArrayList<>();
@@ -488,11 +536,10 @@ public class PublishAndAuditService {
                 continue;
             }
             try {
-                Optional<PublishPlanView> plan = createPublishPlanInternal(
-                        ctx, workspaceId, item.modelTableId(), verNo, environmentId, true, batchId, execMode);
+                Optional<PublishPlanView> plan = createBatchItem(ctx, workspaceId, item.modelTableId(),
+                        verNo, environmentId, true, batchId, execMode, exportImmediately);
                 if (plan.isPresent()) {
-                    PublishPlanView p = exportImmediately ? exportPlan(ctx, plan.get().id()) : plan.get();
-                    created.add(p);
+                    created.add(plan.get());
                 } else {
                     skippedTables.add(tName + " (v" + verNo + " 线上已一致)");
                 }
@@ -502,7 +549,7 @@ public class PublishAndAuditService {
         }
 
         if (created.isEmpty()) {
-            jdbcTemplate.update("DELETE FROM pub_batch WHERE id = ?", batchId);
+            batchMapper.deleteById(batchId);
             return new BatchCreationOutput(null, List.of(), skippedTables, errors);
         }
 
@@ -512,61 +559,49 @@ public class PublishAndAuditService {
     }
 
     public List<PublishBatchView> listBatches(long tenantId, long workspaceId) {
-        var envMap = envService.listEnvironments(tenantId, workspaceId).stream()
+        Map<Long, EnvironmentView> envMap = envService.listEnvironments(tenantId, workspaceId).stream()
                 .collect(Collectors.toMap(EnvironmentView::id, e -> e));
+        Map<Long, String> tableNames = modelingService.listTableNamesInWorkspace(tenantId, workspaceId);
 
-        List<Map<String, Object>> batchRows = jdbcTemplate.queryForList("""
-                SELECT id, batch_no, environment_id, exec_mode, remark, created_by, created_at
-                FROM pub_batch
-                WHERE tenant_id = ? AND workspace_id = ?
-                ORDER BY id DESC
-                """, tenantId, workspaceId);
+        List<PubBatchEntity> batchRows = batchMapper.selectList(Wrappers.<PubBatchEntity>lambdaQuery()
+                .eq(PubBatchEntity::getTenantId, tenantId)
+                .eq(PubBatchEntity::getWorkspaceId, workspaceId)
+                .orderByDesc(PubBatchEntity::getId));
 
-        List<Map<String, Object>> planMetaRows = jdbcTemplate.queryForList("""
-                SELECT id, batch_id, created_by
-                FROM pub_publish_plan
-                WHERE tenant_id = ? AND workspace_id = ?
-                ORDER BY id DESC
-                """, tenantId, workspaceId);
+        List<PubPublishPlanEntity> planEntities = publishPlanMapper.selectList(Wrappers.<PubPublishPlanEntity>lambdaQuery()
+                .eq(PubPublishPlanEntity::getTenantId, tenantId)
+                .eq(PubPublishPlanEntity::getWorkspaceId, workspaceId)
+                .orderByDesc(PubPublishPlanEntity::getId));
 
         Map<Long, List<PublishPlanView>> byBatch = new LinkedHashMap<>();
         List<PublishBatchView> out = new ArrayList<>();
 
-        for (Map<String, Object> pm : planMetaRows) {
-            long planId = ((Number) pm.get("id")).longValue();
-            Number bIdNum = (Number) pm.get("batch_id");
-            PublishPlanView pv = getPublishPlan(tenantId, planId);
-            if (bIdNum != null) {
-                byBatch.computeIfAbsent(bIdNum.longValue(), k -> new ArrayList<>()).add(pv);
+        for (PubPublishPlanEntity pe : planEntities) {
+            PublishPlanView pv = toPublishPlanView(tenantId, pe, tableNames, envMap);
+            if (pe.getBatchId() != null) {
+                byBatch.computeIfAbsent(pe.getBatchId(), k -> new ArrayList<>()).add(pv);
             } else {
                 // Legacy plan created before V5 pub_batch -> present cleanly as single-plan batch
                 EnvironmentView env = envMap.get(pv.environmentId());
-                String createdBy = (String) pm.get("created_by");
                 out.add(buildBatchView(
                         -pv.id(), "#" + pv.id(), pv.environmentId(),
                         env != null ? env.envCode() : pv.envCode(),
                         env != null ? env.envName() : pv.envCode(),
                         env != null ? env.controlMode() : EnvironmentService.MODE_DIRECT,
-                        pv.execMode(), null, createdBy, pv.createdAt(), List.of(pv)));
+                        pv.execMode(), null, pe.getCreatedBy(), pv.createdAt(), List.of(pv)));
             }
         }
 
-        for (Map<String, Object> br : batchRows) {
-            long bid = ((Number) br.get("id")).longValue();
-            List<PublishPlanView> plans = byBatch.getOrDefault(bid, List.of());
+        for (PubBatchEntity br : batchRows) {
+            List<PublishPlanView> plans = byBatch.getOrDefault(br.getId(), List.of());
             if (plans.isEmpty()) continue;
-            long envId = ((Number) br.get("environment_id")).longValue();
-            EnvironmentView env = envMap.get(envId);
+            EnvironmentView env = envMap.get(br.getEnvironmentId());
             out.add(buildBatchView(
-                    bid, (String) br.get("batch_no"), envId,
+                    br.getId(), br.getBatchNo(), br.getEnvironmentId(),
                     env != null ? env.envCode() : plans.get(0).envCode(),
                     env != null ? env.envName() : plans.get(0).envCode(),
                     env != null ? env.controlMode() : EnvironmentService.MODE_DIRECT,
-                    (String) br.get("exec_mode"),
-                    (String) br.get("remark"),
-                    (String) br.get("created_by"),
-                    toLocalDateTime(br.get("created_at")),
-                    plans));
+                    br.getExecMode(), br.getRemark(), br.getCreatedBy(), br.getCreatedAt(), plans));
         }
 
         out.sort(Comparator.comparing(PublishBatchView::createdAt, Comparator.nullsLast(Comparator.reverseOrder())));
@@ -574,68 +609,83 @@ public class PublishAndAuditService {
     }
 
     public PublishBatchView getBatch(long tenantId, long batchId) {
+        return getBatch(tenantId, batchId, null);
+    }
+
+    PublishBatchView getBatch(long tenantId, long batchId, List<PublishPlanView> createdPlans) {
         if (batchId < 0) {
             PublishPlanView pv = getPublishPlan(tenantId, -batchId);
             EnvironmentView env = envService.getEnvironment(tenantId, pv.environmentId());
-            String createdBy = jdbcTemplate.queryForObject(
-                    "SELECT created_by FROM pub_publish_plan WHERE tenant_id = ? AND id = ?",
-                    String.class, tenantId, pv.id());
+            PubPublishPlanEntity meta = publishPlanMapper.selectOne(Wrappers.<PubPublishPlanEntity>lambdaQuery()
+                    .select(PubPublishPlanEntity::getCreatedBy)
+                    .eq(PubPublishPlanEntity::getTenantId, tenantId)
+                    .eq(PubPublishPlanEntity::getWorkspaceId, RoleGuard.DEFAULT_WORKSPACE_ID)
+                    .eq(PubPublishPlanEntity::getId, pv.id())
+                    .last("LIMIT 1"));
+            String createdBy = meta == null ? null : meta.getCreatedBy();
             return buildBatchView(
                     -pv.id(), "#" + pv.id(), pv.environmentId(), env.envCode(), env.envName(), env.controlMode(),
                     pv.execMode(), null, createdBy, pv.createdAt(), List.of(pv));
         }
-        List<Map<String, Object>> rows = jdbcTemplate.queryForList("""
-                SELECT id, batch_no, environment_id, exec_mode, remark, created_by, created_at
-                FROM pub_batch WHERE tenant_id = ? AND id = ?
-                """, tenantId, batchId);
-        if (rows.isEmpty()) {
-            throw new DomainException(HttpStatus.NOT_FOUND, "物化批次不存在: " + batchId);
+        PubBatchEntity br = batchMapper.selectOne(Wrappers.<PubBatchEntity>lambdaQuery()
+                .eq(PubBatchEntity::getTenantId, tenantId)
+                .eq(PubBatchEntity::getWorkspaceId, RoleGuard.DEFAULT_WORKSPACE_ID)
+                .eq(PubBatchEntity::getId, batchId)
+                .last("LIMIT 1"));
+        if (br == null) {
+            throw new DomainException(HttpStatus.NOT_FOUND, "物化批次不存在或不属于当前工作空间: " + batchId);
         }
-        Map<String, Object> br = rows.get(0);
-        long envId = ((Number) br.get("environment_id")).longValue();
-        EnvironmentView env = envService.getEnvironment(tenantId, envId);
-        List<Long> planIds = jdbcTemplate.queryForList(
-                "SELECT id FROM pub_publish_plan WHERE tenant_id = ? AND batch_id = ? ORDER BY id ASC",
-                Long.class, tenantId, batchId);
-        List<PublishPlanView> plans = planIds.stream().map(id -> getPublishPlan(tenantId, id)).toList();
+        EnvironmentView env = envService.getEnvironment(tenantId, br.getEnvironmentId());
+        Map<Long, String> tableNames = modelingService.listTableNamesInWorkspace(tenantId, RoleGuard.DEFAULT_WORKSPACE_ID);
+        Map<Long, EnvironmentView> envMap = Map.of(env.id(), env);
+        List<PublishPlanView> plans = createdPlans != null ? createdPlans : publishPlanMapper.selectList(Wrappers.<PubPublishPlanEntity>lambdaQuery()
+                .eq(PubPublishPlanEntity::getTenantId, tenantId)
+                .eq(PubPublishPlanEntity::getWorkspaceId, RoleGuard.DEFAULT_WORKSPACE_ID)
+                .eq(PubPublishPlanEntity::getBatchId, batchId)
+                .orderByAsc(PubPublishPlanEntity::getId))
+                .stream()
+                .map(pe -> toPublishPlanView(tenantId, pe, tableNames, envMap))
+                .toList();
         return buildBatchView(
-                batchId, (String) br.get("batch_no"), envId, env.envCode(), env.envName(), env.controlMode(),
-                (String) br.get("exec_mode"), (String) br.get("remark"), (String) br.get("created_by"),
-                toLocalDateTime(br.get("created_at")), plans);
-    }
-
-    private LocalDateTime toLocalDateTime(Object v) {
-        if (v == null) return null;
-        if (v instanceof LocalDateTime ldt) return ldt;
-        if (v instanceof Timestamp ts) return ts.toLocalDateTime();
-        return null;
+                batchId, br.getBatchNo(), br.getEnvironmentId(), env.envCode(), env.envName(), env.controlMode(),
+                br.getExecMode(), br.getRemark(), br.getCreatedBy(), br.getCreatedAt(), plans);
     }
 
     public List<Long> listPlanIdsInBatch(long tenantId, long batchId) {
         if (batchId < 0) {
             return List.of(-batchId);
         }
-        return jdbcTemplate.queryForList(
-                "SELECT id FROM pub_publish_plan WHERE tenant_id = ? AND batch_id = ? ORDER BY id ASC",
-                Long.class, tenantId, batchId);
+        return publishPlanMapper.selectList(Wrappers.<PubPublishPlanEntity>lambdaQuery()
+                .select(PubPublishPlanEntity::getId)
+                .eq(PubPublishPlanEntity::getTenantId, tenantId)
+                .eq(PubPublishPlanEntity::getWorkspaceId, RoleGuard.DEFAULT_WORKSPACE_ID)
+                .eq(PubPublishPlanEntity::getBatchId, batchId)
+                .orderByAsc(PubPublishPlanEntity::getId))
+                .stream()
+                .map(PubPublishPlanEntity::getId)
+                .toList();
     }
 
     private PublishBatchView buildBatchView(
             long id, String batchNo, long envId, String envCode, String envName, String controlMode,
             String execMode, String remark, String createdBy, LocalDateTime createdAt, List<PublishPlanView> plans
     ) {
-        int ok = 0, pendingVerify = 0, ready = 0, failed = 0, cancelled = 0;
+        int approval = 0, executing = 0, ok = 0, pendingVerify = 0, ready = 0, failed = 0, cancelled = 0;
         for (PublishPlanView p : plans) {
             switch (p.status()) {
                 case "SUCCEEDED", "VERIFIED_SUCCEEDED", "VERIFIED_STALE" -> ok++;
-                case "EXPORTED", "EXECUTING", "NEEDS_APPROVAL" -> pendingVerify++;
+                case "EXPORTED" -> pendingVerify++;
+                case "EXECUTING" -> executing++;
+                case "NEEDS_APPROVAL", "PENDING_APPROVAL" -> approval++;
                 case "READY" -> ready++;
                 case "CANCELLED" -> cancelled++;
                 default -> failed++;
             }
         }
         String overall;
-        if (pendingVerify > 0) overall = "PENDING_VERIFY";
+        if (executing > 0) overall = "EXECUTING";
+        else if (approval > 0) overall = "PENDING_APPROVAL";
+        else if (pendingVerify > 0) overall = "PENDING_VERIFY";
         else if (ready > 0) overall = "READY";
         else if (failed > 0 && ok > 0) overall = "PARTIAL_FAILED";
         else if (failed > 0) overall = "FAILED";
@@ -644,7 +694,7 @@ public class PublishAndAuditService {
 
         return new PublishBatchView(
                 id, batchNo, envId, envCode, envName, controlMode, execMode, remark, overall,
-                plans.size(), ok, pendingVerify, failed, cancelled, createdBy, createdAt, plans);
+                plans.size(), approval, executing, ok, pendingVerify, failed, cancelled, createdBy, createdAt, plans);
     }
 
     public BatchCreatePlanResult createPublishPlansBatch(
@@ -676,8 +726,8 @@ public class PublishAndAuditService {
                 continue;
             }
             try {
-                Optional<PublishPlanView> plan = createPublishPlanInternal(
-                        ctx, workspaceId, item.modelTableId(), verNo, environmentId, skipIfNoDiff, null, "EXPORT_MANUAL");
+                Optional<PublishPlanView> plan = createBatchItem(ctx, workspaceId, item.modelTableId(),
+                        verNo, environmentId, skipIfNoDiff, null, "EXPORT_MANUAL", false);
                 if (plan.isPresent()) {
                     created.add(plan.get());
                 } else {
@@ -693,20 +743,71 @@ public class PublishAndAuditService {
         );
     }
 
+    @Transactional
     public List<PublishPlanView> exportPlansBatch(RequestContext ctx, List<Long> planIds) {
         if (planIds == null || planIds.isEmpty()) {
             throw new DomainException(HttpStatus.BAD_REQUEST, "请至少选择一张物化单");
         }
-        List<PublishPlanView> out = new ArrayList<>();
-        for (Long id : planIds) {
-            PublishPlanView p = getPublishPlan(ctx.tenantId(), id);
-            if ("READY".equals(p.status())) {
-                out.add(exportPlan(ctx, id));
-            } else if ("EXPORTED".equals(p.status()) || "VERIFY_FAILED".equals(p.status())) {
-                out.add(p);
+        Set<Long> uniqueIds = new LinkedHashSet<>(planIds);
+        List<PublishPlanView> validated = new ArrayList<>();
+        List<Long> readyToTransition = new ArrayList<>();
+
+        // Phase 1: pre-validate ALL requested plans before mutating any state (all-or-nothing)
+        for (Long id : uniqueIds) {
+            // Enforces tenant + workspace ownership (throws 404 if missing or cross-workspace)
+            PublishPlanView p = getPublishPlan(ctx.tenantId(), id, true);
+            String st = p.status();
+            if ("READY".equals(st)) {
+                rejectLegacyIndexDrops(ctx.tenantId(), id);
+                requireApprovedIfRequired(ctx.tenantId(), id);
+                readyToTransition.add(id);
+                validated.add(p);
+            } else if ("EXPORTED".equals(st) || "VERIFY_FAILED".equals(st)) {
+                rejectLegacyIndexDrops(ctx.tenantId(), id);
+                requireApprovedIfRequired(ctx.tenantId(), id);
+                validated.add(p);
+            } else if ("PENDING_APPROVAL".equals(st) || "NEEDS_APPROVAL".equals(st) || "REJECTED".equals(st)) {
+                requireApprovedIfRequired(ctx.tenantId(), id);
+            } else if ("SUCCEEDED".equals(st) || "VERIFIED_SUCCEEDED".equals(st) || "VERIFIED_STALE".equals(st)) {
+                // Historical completed plans still must pass legacy DROP INDEX check before SQL re-export
+                rejectLegacyIndexDrops(ctx.tenantId(), id);
+                validated.add(p);
             }
+            // CANCELLED / FAILED / EXECUTION_UNKNOWN / EXECUTING are intentionally excluded
+        }
+        if (validated.isEmpty()) {
+            throw new DomainException(HttpStatus.CONFLICT, "所选物化单当前状态不支持导出");
+        }
+
+        // Phase 2: atomically transition all READY plans -> EXPORTED within this single transaction
+        Map<Long, PublishPlanView> refreshed = new HashMap<>();
+        for (Long id : readyToTransition) {
+            int updated = publishPlanMapper.update(null, Wrappers.<PubPublishPlanEntity>lambdaUpdate()
+                    .set(PubPublishPlanEntity::getStatus, "EXPORTED")
+                    .set(PubPublishPlanEntity::getUpdatedBy, ctx.actorId())
+                    .eq(PubPublishPlanEntity::getTenantId, ctx.tenantId())
+                    .eq(PubPublishPlanEntity::getWorkspaceId, RoleGuard.DEFAULT_WORKSPACE_ID)
+                    .eq(PubPublishPlanEntity::getId, id)
+                    .in(PubPublishPlanEntity::getStatus, List.of("READY", "EXPORTED")));
+            if (updated == 0) {
+                throw new DomainException(HttpStatus.CONFLICT, "Publish plan is not in READY/EXPORTED state: " + id);
+            }
+            refreshed.put(id, getPublishPlan(ctx.tenantId(), id, true));
+        }
+
+        List<PublishPlanView> out = new ArrayList<>(validated.size());
+        for (PublishPlanView p : validated) {
+            out.add(refreshed.getOrDefault(p.id(), p));
         }
         return out;
+    }
+
+    private Optional<PublishPlanView> createBatchItem(RequestContext ctx, long workspaceId, long tableId,
+                                                      int version, long environmentId, boolean skipIfNoDiff,
+                                                      Long batchId, String execMode, boolean exportImmediately) {
+        return createItemTransaction.execute(status -> createPublishPlanInternal(
+                ctx, workspaceId, tableId, version, environmentId, skipIfNoDiff, batchId, execMode)
+                .map(plan -> exportImmediately && "READY".equals(plan.status()) ? exportPlan(ctx, plan.id()) : plan));
     }
 
     public BatchPlanActionResult verifyPlansBatch(RequestContext ctx, List<Long> planIds) {
@@ -723,7 +824,12 @@ public class PublishAndAuditService {
                     results.add(new BatchActionItemResult(id, p.tableName(), "SKIPPED", "当前状态 [" + p.status() + "] 无需人工核验"));
                     continue;
                 }
-                VerificationOutcome outcome = verifyManualExecution(ctx, id);
+                VerificationOutcome outcome = verifyTransaction.execute(status -> verifyManualExecution(ctx, id));
+                if (outcome == null) {
+                    fail++;
+                    results.add(new BatchActionItemResult(id, p.tableName(), "FAILED", "核验事务返回为空"));
+                    continue;
+                }
                 if (outcome.newStatus() == PublishStatus.VERIFIED_SUCCEEDED) {
                     ok++;
                     results.add(new BatchActionItemResult(id, p.tableName(), "SUCCEEDED", outcome.reason()));
@@ -744,52 +850,116 @@ public class PublishAndAuditService {
 
     @Transactional
     public PublishPlanView exportPlan(RequestContext ctx, long planId) {
-        int updated = jdbcTemplate.update("""
-                UPDATE pub_publish_plan SET status = 'EXPORTED', updated_by = ?
-                WHERE tenant_id = ? AND id = ? AND status IN ('READY', 'EXPORTED')
-                """, ctx.actorId(), ctx.tenantId(), planId);
+        rejectLegacyIndexDrops(ctx.tenantId(), planId);
+        requireApprovedIfRequired(ctx.tenantId(), planId);
+        int updated = publishPlanMapper.update(null, Wrappers.<PubPublishPlanEntity>lambdaUpdate()
+                .set(PubPublishPlanEntity::getStatus, "EXPORTED")
+                .set(PubPublishPlanEntity::getUpdatedBy, ctx.actorId())
+                .eq(PubPublishPlanEntity::getTenantId, ctx.tenantId())
+                .eq(PubPublishPlanEntity::getWorkspaceId, RoleGuard.DEFAULT_WORKSPACE_ID)
+                .eq(PubPublishPlanEntity::getId, planId)
+                .in(PubPublishPlanEntity::getStatus, List.of("READY", "EXPORTED")));
         if (updated == 0) {
             throw new DomainException(HttpStatus.CONFLICT, "Publish plan is not in READY/EXPORTED state");
         }
-        return getPublishPlan(ctx.tenantId(), planId);
+        return getPublishPlan(ctx.tenantId(), planId, true);
+    }
+
+    void requireApprovedIfRequired(long tenantId, long planId) {
+        PubPublishPlanEntity plan = publishPlanMapper.selectOne(Wrappers.<PubPublishPlanEntity>lambdaQuery()
+                .select(PubPublishPlanEntity::getWorkspaceId, PubPublishPlanEntity::getStatus,
+                        PubPublishPlanEntity::getApprovalId, PubPublishPlanEntity::getEnvironmentId)
+                .eq(PubPublishPlanEntity::getTenantId, tenantId)
+                .eq(PubPublishPlanEntity::getWorkspaceId, RoleGuard.DEFAULT_WORKSPACE_ID)
+                .eq(PubPublishPlanEntity::getId, planId)
+                .last("LIMIT 1"));
+        if (plan == null) {
+            throw new DomainException(HttpStatus.NOT_FOUND, "物化单不存在或不属于当前工作空间: " + planId);
+        }
+        EnvironmentView env = envService.getEnvironment(tenantId, plan.getEnvironmentId());
+        Long approvalId = plan.getApprovalId();
+        String approvalStatus = approvalId == null ? null : governanceService.findApprovalStatus(tenantId, approvalId);
+
+        boolean policyRequired = isApprovalRequiredByPolicy(tenantId, plan.getWorkspaceId(), env.envCode(), env.controlMode());
+        boolean approved = approvalId != null && "APPROVED".equalsIgnoreCase(approvalStatus);
+        if ("PENDING_APPROVAL".equals(plan.getStatus()) || "NEEDS_APPROVAL".equals(plan.getStatus())
+                || "REJECTED".equals(plan.getStatus())
+                || (approvalId != null && !approved)
+                || (policyRequired && !approved)) {
+            throw new DomainException(HttpStatus.FORBIDDEN,
+                    "物化单 #" + planId + " 尚未通过审批（审批状态：" + (approvalStatus == null ? "未提交审批" : approvalStatus) + "），禁止导出或执行");
+        }
+    }
+
+    boolean isApprovalRequiredByPolicy(long tenantId, long workspaceId, String envCode, String controlMode) {
+        EnvironmentService.ApprovalConfigView cfg = envService.getApprovalConfig(tenantId, workspaceId);
+        if (cfg.requirePublishApproval()) {
+            return true;
+        }
+        boolean isControlled = !EnvironmentService.MODE_DIRECT.equalsIgnoreCase(controlMode);
+        if (isControlled && cfg.requireApprovalForControlled()) {
+            return true;
+        }
+        return "PROD".equalsIgnoreCase(envCode) && cfg.requireApprovalForProd();
+    }
+
+    long recordLiveSnapshot(long tenantId, long physicalInstanceId, long datasourceId,
+                            String targetKey, IntrospectResult live) {
+        return saveLiveSnapshot(tenantId, physicalInstanceId, datasourceId, targetKey, live);
+    }
+
+    void rejectLegacyIndexDrops(long tenantId, long planId) {
+        int count = publishStatementMapper.countLegacyIndexDrops(tenantId, planId);
+        if (count > 0) {
+            throw new DomainException(HttpStatus.CONFLICT,
+                    "该发布单包含可能误删线上索引的旧脚本，请取消后重新生成");
+        }
     }
 
     @Transactional
     public VerificationOutcome verifyManualExecution(RequestContext ctx, long planId) {
-        Map<String, Object> row = jdbcTemplate.queryForMap("""
-                SELECT id, workspace_id, model_table_id, model_version_no, environment_id, env_mapping_version,
-                       base_deployment_revision, physical_instance_id, datasource_id, canonical_target_key,
-                       target_schema_hash, status
-                FROM pub_publish_plan WHERE tenant_id = ? AND id = ? FOR UPDATE
-                """, ctx.tenantId(), planId);
+        PubPublishPlanEntity row = publishPlanMapper.selectPlanForUpdate(
+                ctx.tenantId(), RoleGuard.DEFAULT_WORKSPACE_ID, planId);
+        if (row == null) {
+            throw new DomainException(HttpStatus.NOT_FOUND, "物化单不存在或不属于当前工作空间: " + planId);
+        }
+
+        EnvironmentView env = envService.getEnvironment(ctx.tenantId(), row.getEnvironmentId());
+        String envCode = env.envCode();
+        String controlMode = env.controlMode();
+        boolean isControlled = !EnvironmentService.MODE_DIRECT.equalsIgnoreCase(controlMode);
+        if (isControlled || "PROD".equalsIgnoreCase(envCode)) {
+            RoleGuard.requireAny(ctx, RoleGuard.TENANT_ADMIN, RoleGuard.WORKSPACE_ADMIN);
+        } else {
+            RoleGuard.requireAny(ctx, RoleGuard.TENANT_ADMIN, RoleGuard.WORKSPACE_ADMIN, RoleGuard.DW_DEVELOPER);
+        }
 
         PublishPlanSnapshot snap = new PublishPlanSnapshot(
                 planId,
-                ((Number) row.get("model_version_no")).intValue(),
-                (String) row.get("target_schema_hash"),
-                ((Number) row.get("env_mapping_version")).intValue(),
-                ((Number) row.get("base_deployment_revision")).intValue(),
-                PublishStatus.valueOf((String) row.get("status"))
+                row.getModelVersionNo(),
+                row.getTargetSchemaHash(),
+                row.getEnvMappingVersion(),
+                row.getBaseDeploymentRevision(),
+                PublishStatus.valueOf(row.getStatus())
         );
 
-        long workspaceId = ((Number) row.get("workspace_id")).longValue();
-        long modelTableId = ((Number) row.get("model_table_id")).longValue();
-        long environmentId = ((Number) row.get("environment_id")).longValue();
-        long datasourceId = ((Number) row.get("datasource_id")).longValue();
-        String targetKey = (String) row.get("canonical_target_key");
+        long workspaceId = row.getWorkspaceId();
+        long modelTableId = row.getModelTableId();
+        long environmentId = row.getEnvironmentId();
+        long datasourceId = row.getDatasourceId();
+        String targetKey = row.getCanonicalTargetKey();
 
         ModelVersionSnapshot ver = modelingService.getVersion(ctx.tenantId(), modelTableId, snap.modelVersionNo());
         DbMappingView currentMapping = envService.listDbMappings(ctx.tenantId(), workspaceId).stream()
-                .filter(m -> m.environmentId() == environmentId && m.logicalDbName().equals(ver.logicalDbName()))
+                .filter(m -> m.environmentId() == environmentId && m.engineType().equalsIgnoreCase(ver.engineType())
+                        && m.logicalDbName().equals(ver.logicalDbName()))
                 .findFirst().orElse(null);
         int currentMappingVer = currentMapping == null ? -1 : currentMapping.mappingVersion();
-        String physicalDb = currentMapping != null ? currentMapping.physicalSchema() : extractDbFromTargetKey(targetKey);
+        FrozenMysqlTarget target = FrozenMysqlTarget.parse(targetKey);
 
-        DatasourceWithSecret ds = envService.loadDatasourceSecret(ctx.tenantId(), datasourceId);
-        IntrospectResult live = introspector.introspectTable(
-                ds.host(), ds.port(), ds.username(), ds.password(),
-                physicalDb, ver.tableName(), ds.caseSensitivityMode());
-        saveLiveSnapshot(ctx.tenantId(), ds.physicalInstanceId(), ds.id(), targetKey, live);
+        DatasourceWithSecret ds = envService.loadDatasourceSecret(ctx.tenantId(), workspaceId, datasourceId);
+        IntrospectResult live = target.introspect(introspector, ds, row.getPhysicalInstanceId());
+        saveLiveSnapshot(ctx.tenantId(), row.getPhysicalInstanceId(), datasourceId, targetKey, live);
 
         EnvDeploymentState currentDeploy = deploymentPointerService.load(ctx.tenantId(), modelTableId, environmentId);
         VerificationOutcome outcome = stateMachine.verifyManualExecution(
@@ -808,8 +978,11 @@ public class PublishAndAuditService {
             }
         }
 
-        jdbcTemplate.update("UPDATE pub_publish_plan SET status = ?, updated_by = ? WHERE tenant_id = ? AND id = ?",
-                finalStatus.name(), ctx.actorId(), ctx.tenantId(), planId);
+        publishPlanMapper.update(null, Wrappers.<PubPublishPlanEntity>lambdaUpdate()
+                .set(PubPublishPlanEntity::getStatus, finalStatus.name())
+                .set(PubPublishPlanEntity::getUpdatedBy, ctx.actorId())
+                .eq(PubPublishPlanEntity::getTenantId, ctx.tenantId())
+                .eq(PubPublishPlanEntity::getId, planId));
 
         auditWriter.recordAudit(ctx.tenantId(), workspaceId, ctx.actorId(), "VERIFY_PUBLISH_PLAN",
                 "PUBLISH_PLAN", String.valueOf(planId), snap.status().name(), finalStatus.name(), finalReason);
@@ -818,271 +991,88 @@ public class PublishAndAuditService {
     }
 
     public List<PublishPlanView> listPublishPlans(long tenantId, long workspaceId) {
-        List<Long> ids = jdbcTemplate.queryForList(
-                "SELECT id FROM pub_publish_plan WHERE tenant_id = ? AND workspace_id = ? ORDER BY id DESC",
-                Long.class, tenantId, workspaceId);
-        return ids.stream().map(id -> getPublishPlan(tenantId, id)).toList();
+        List<PubPublishPlanEntity> entities = publishPlanMapper.selectList(Wrappers.<PubPublishPlanEntity>lambdaQuery()
+                .eq(PubPublishPlanEntity::getTenantId, tenantId)
+                .eq(PubPublishPlanEntity::getWorkspaceId, workspaceId)
+                .orderByDesc(PubPublishPlanEntity::getId));
+        if (entities.isEmpty()) {
+            return List.of();
+        }
+        Map<Long, String> tableNames = modelingService.listTableNamesInWorkspace(tenantId, workspaceId);
+        Map<Long, EnvironmentView> envMap = envService.listEnvironments(tenantId, workspaceId).stream()
+                .collect(Collectors.toMap(EnvironmentView::id, e -> e));
+        return entities.stream().map(e -> toPublishPlanView(tenantId, e, tableNames, envMap)).toList();
     }
 
     public PublishPlanView getPublishPlan(long tenantId, long planId) {
-        List<PublishPlanView> list = jdbcTemplate.query("""
-                SELECT p.id, p.model_table_id, t.table_name, p.model_version_no, p.environment_id,
-                       e.env_code, p.canonical_target_key, p.max_data_risk, p.max_runtime_impact,
-                       p.exec_mode, p.status, p.created_at
-                FROM pub_publish_plan p
-                JOIN mdl_table t ON t.id = p.model_table_id
-                JOIN env_environment e ON e.id = p.environment_id
-                WHERE p.tenant_id = ? AND p.id = ?
-                """, (rs, r) -> {
-            Timestamp ts = rs.getTimestamp("created_at");
-            return new PublishPlanView(
-                    rs.getLong("id"), rs.getLong("model_table_id"), rs.getString("table_name"),
-                    rs.getInt("model_version_no"), rs.getLong("environment_id"), rs.getString("env_code"),
-                    rs.getString("canonical_target_key"), rs.getString("max_data_risk"),
-                    rs.getString("max_runtime_impact"), rs.getString("exec_mode"), rs.getString("status"),
-                    ts == null ? null : ts.toLocalDateTime(),
-                    loadStatements(tenantId, planId)
-            );
-        }, tenantId, planId);
-        if (list.isEmpty()) throw new DomainException(HttpStatus.NOT_FOUND, "Publish plan not found: " + planId);
-        return list.get(0);
+        return getPublishPlan(tenantId, planId, false);
     }
 
-    @Transactional
-    public ComplianceReportView runComplianceAudit(RequestContext ctx, long workspaceId, long modelTableId, long environmentId) {
-        List<ModelVersionSnapshot> versions = modelingService.listVersions(ctx.tenantId(), modelTableId);
-        if (versions.isEmpty()) {
-            throw new DomainException(HttpStatus.BAD_REQUEST, "请先发布至少一个模型版本再执行落标稽核");
+    private PublishPlanView getPublishPlan(long tenantId, long planId, boolean includeSql) {
+        PubPublishPlanEntity e = publishPlanMapper.selectOne(Wrappers.<PubPublishPlanEntity>lambdaQuery()
+                .eq(PubPublishPlanEntity::getTenantId, tenantId)
+                .eq(PubPublishPlanEntity::getWorkspaceId, RoleGuard.DEFAULT_WORKSPACE_ID)
+                .eq(PubPublishPlanEntity::getId, planId)
+                .last("LIMIT 1"));
+        if (e == null) {
+            throw new DomainException(HttpStatus.NOT_FOUND, "Publish plan not found: " + planId);
         }
-        ModelVersionSnapshot latest = versions.get(0);
-        LayerView layer = modelingService.getLayer(ctx.tenantId(), latest.layerId());
-
-        // 1. Naming check (layer prefix)
-        boolean namingOk = latest.tableName().toLowerCase(Locale.ROOT).startsWith(layer.code().toLowerCase(Locale.ROOT) + "_");
-
-        // 2. Field standard binding & version drift check
-        int totalCols = latest.columns().size();
-        int boundCols = 0;
-        int versionDriftCount = 0;
-        List<String> unboundColumns = new ArrayList<>();
-        List<String> findings = new ArrayList<>();
-        if (!namingOk) {
-            findings.add("表名未以分层前缀 " + layer.code().toLowerCase(Locale.ROOT) + "_ 开头（-15 分）");
-        }
-        for (ModelColumnInput col : latest.columns()) {
-            if (col.dataElementId() != null && col.dataElementVersion() != null) {
-                boundCols++;
-                Integer deLatest = jdbcTemplate.queryForObject(
-                        "SELECT latest_version FROM std_data_element WHERE tenant_id = ? AND id = ?",
-                        Integer.class, ctx.tenantId(), col.dataElementId());
-                if (deLatest != null && deLatest > col.dataElementVersion()) {
-                    versionDriftCount++;
-                    findings.add("字段 " + col.colName() + " 数据元版本漂移（绑定 v" + col.dataElementVersion() + " < 最新 v" + deLatest + "，-5 分）");
-                }
-            } else {
-                unboundColumns.add(col.colName());
-            }
-        }
-        if (!unboundColumns.isEmpty()) {
-            findings.add("未绑定数据元字段（" + unboundColumns.size() + "/" + totalCols + "）：" + String.join("、", unboundColumns));
-        }
-
-        // 3. Live MySQL schema drift check against THIS environment's deployed version (not always latest design!)
-        EnvDeploymentState envDeploy = deploymentPointerService.load(ctx.tenantId(), modelTableId, environmentId);
-        String schemaDriftStatus;
-        List<String> driftDiffs = new ArrayList<>();
-        Integer deployedVersionNo = envDeploy == null ? null : envDeploy.deployedVersionNo();
-
-        if (envDeploy == null) {
-            schemaDriftStatus = "NOT_DEPLOYED";
-            findings.add("当前环境尚未部署该模型表（最新设计版本 v" + latest.versionNo() + "）");
-        } else {
-            if (envDeploy.deployedVersionNo() < latest.versionNo()) {
-                findings.add("当前环境已部署 v" + envDeploy.deployedVersionNo() + "，存在待发布新设计版本 v" + latest.versionNo());
-            }
-            Optional<DbMappingView> mappingOpt = envService.listDbMappings(ctx.tenantId(), workspaceId).stream()
-                    .filter(m -> m.environmentId() == environmentId && m.logicalDbName().equals(latest.logicalDbName()))
-                    .findFirst();
-            if (mappingOpt.isPresent()) {
-                DbMappingView mapping = mappingOpt.get();
-                DatasourceWithSecret ds = envService.loadDatasourceSecret(ctx.tenantId(), mapping.datasourceId());
-                IntrospectResult live = introspector.introspectTable(
-                        ds.host(), ds.port(), ds.username(), ds.password(),
-                        mapping.physicalSchema(), latest.tableName(), ds.caseSensitivityMode());
-                if (live.state() == IntrospectState.TARGET_NOT_EXISTS) {
-                    schemaDriftStatus = "TARGET_DROPPED";
-                    findings.add("目标环境已部署表被删除或不存在（-20 分）");
-                } else if (live.state() == IntrospectState.EXISTS) {
-                    if (Objects.equals(live.schemaHash(), envDeploy.deployedSchemaHash())) {
-                        schemaDriftStatus = "NONE";
-                    } else {
-                        schemaDriftStatus = "DRIFTED";
-                        findings.add("线上物理表结构与已部署版本 v" + envDeploy.deployedVersionNo() + " 不一致（-20 分）");
-                        ModelVersionSnapshot deployedSnap = modelingService.getVersion(ctx.tenantId(), modelTableId, envDeploy.deployedVersionNo());
-                        CanonicalTableSchema deployedCanonical = modelingService.toCanonicalSchema(
-                                deployedSnap.tableName(), deployedSnap.dbComment(), deployedSnap.columns());
-                        driftDiffs.addAll(summarizeSchemaDrift(deployedCanonical, live.schema()));
-                    }
-                } else {
-                    schemaDriftStatus = "UNKNOWN";
-                    findings.add("采集失败：" + live.errorMessage());
-                }
-            } else {
-                schemaDriftStatus = "UNKNOWN";
-                findings.add("当前环境未配置逻辑库映射，无法采集线上表结构");
-            }
-        }
-
-        double boundBase = totalCols == 0 ? 0.0 : (boundCols * 100.0 / totalCols);
-        double namingPenalty = namingOk ? 0.0 : 15.0;
-        double versionDriftPenalty = versionDriftCount * 5.0;
-        double schemaDriftPenalty = ("DRIFTED".equals(schemaDriftStatus) || "TARGET_DROPPED".equals(schemaDriftStatus)) ? 20.0 : 0.0;
-        double finalVal = Math.max(0.0, boundBase - namingPenalty - versionDriftPenalty - schemaDriftPenalty);
-        BigDecimal score = BigDecimal.valueOf(finalVal).setScale(2, RoundingMode.HALF_UP);
-
-        String detailJson;
-        try {
-            Map<String, Object> detail = new LinkedHashMap<>();
-            detail.put("totalColumns", totalCols);
-            detail.put("boundColumns", boundCols);
-            detail.put("unboundColumns", unboundColumns);
-            detail.put("deployedVersionNo", deployedVersionNo);
-            detail.put("latestVersionNo", latest.versionNo());
-            detail.put("scoreBreakdown", Map.of(
-                    "boundBaseScore", BigDecimal.valueOf(boundBase).setScale(2, RoundingMode.HALF_UP),
-                    "namingPenalty", namingPenalty,
-                    "versionDriftPenalty", versionDriftPenalty,
-                    "schemaDriftPenalty", schemaDriftPenalty
-            ));
-            detail.put("driftDiffs", driftDiffs);
-            detail.put("findings", findings);
-            detailJson = objectMapper.writeValueAsString(detail);
-        } catch (Exception e) {
-            detailJson = "{}";
-        }
-
-        KeyHolder kh = new GeneratedKeyHolder();
-        String finalDrift = schemaDriftStatus;
-        String finalDetail = detailJson;
-        int finalDriftCnt = versionDriftCount;
-        jdbcTemplate.update(conn -> {
-            PreparedStatement ps = conn.prepareStatement("""
-                    INSERT INTO aud_compliance_report
-                      (tenant_id, workspace_id, model_table_id, environment_id, compliance_score,
-                       naming_ok, version_drift_count, schema_drift_status, detail_json)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """, Statement.RETURN_GENERATED_KEYS);
-            ps.setLong(1, ctx.tenantId());
-            ps.setLong(2, workspaceId);
-            ps.setLong(3, modelTableId);
-            ps.setLong(4, environmentId);
-            ps.setBigDecimal(5, score);
-            ps.setBoolean(6, namingOk);
-            ps.setInt(7, finalDriftCnt);
-            ps.setString(8, finalDrift);
-            ps.setString(9, finalDetail);
-            return ps;
-        }, kh);
-
-        return listComplianceReports(ctx.tenantId(), workspaceId).stream()
-                .filter(r -> r.id() == kh.getKey().longValue()).findFirst().orElseThrow();
-    }
-
-    public List<ComplianceReportView> listComplianceReports(long tenantId, long workspaceId) {
-        return jdbcTemplate.query("""
-                SELECT r.id, r.model_table_id, t.table_name, r.environment_id, e.env_code,
-                       r.compliance_score, r.naming_ok, r.version_drift_count, r.schema_drift_status,
-                       r.detail_json, r.audited_at
-                FROM aud_compliance_report r
-                JOIN mdl_table t ON t.id = r.model_table_id
-                JOIN env_environment e ON e.id = r.environment_id
-                WHERE r.tenant_id = ? AND r.workspace_id = ?
-                ORDER BY r.id DESC LIMIT 50
-                """, (rs, idx) -> {
-            Timestamp ts = rs.getTimestamp("audited_at");
-            return new ComplianceReportView(
-                    rs.getLong("id"), rs.getLong("model_table_id"), rs.getString("table_name"),
-                    rs.getLong("environment_id"), rs.getString("env_code"),
-                    rs.getBigDecimal("compliance_score"), rs.getBoolean("naming_ok"),
-                    rs.getInt("version_drift_count"), rs.getString("schema_drift_status"),
-                    rs.getString("detail_json"), ts == null ? null : ts.toLocalDateTime()
-            );
-        }, tenantId, workspaceId);
+        ModelTableIdentity tbl = modelingService.findTableIdentity(tenantId, RoleGuard.DEFAULT_WORKSPACE_ID, e.getModelTableId());
+        EnvironmentView env = envService.getEnvironment(tenantId, e.getEnvironmentId());
+        return new PublishPlanView(
+                e.getId(), e.getModelTableId(),
+                tbl != null ? tbl.tableName() : ("#" + e.getModelTableId()),
+                e.getModelVersionNo(), e.getEnvironmentId(), env.envCode(),
+                e.getCanonicalTargetKey(), e.getMaxDataRisk(), e.getMaxRuntimeImpact(),
+                e.getExecMode(), e.getStatus(), e.getCreatedAt(), loadStatements(tenantId, planId, includeSql)
+        );
     }
 
     public List<EnvDeploymentView> listDeployments(long tenantId, long workspaceId) {
-        return jdbcTemplate.query("""
-                SELECT d.model_table_id, d.environment_id, e.env_code, d.deployed_version_no,
-                       d.deployment_revision, d.last_publish_plan_id, d.deployed_at
-                FROM pub_env_deployment d
-                JOIN env_environment e ON e.id = d.environment_id
-                JOIN mdl_table t ON t.id = d.model_table_id
-                WHERE d.tenant_id = ? AND t.workspace_id = ?
-                ORDER BY d.model_table_id ASC, e.sort_order ASC, e.id ASC
-                """, (rs, idx) -> {
-            Timestamp ts = rs.getTimestamp("deployed_at");
-            return new EnvDeploymentView(
-                    rs.getLong("model_table_id"),
-                    rs.getLong("environment_id"),
-                    rs.getString("env_code"),
-                    rs.getInt("deployed_version_no"),
-                    rs.getInt("deployment_revision"),
-                    rs.getObject("last_publish_plan_id", Long.class),
-                    ts == null ? null : ts.toLocalDateTime()
-            );
-        }, tenantId, workspaceId);
-    }
-
-    public BatchAuditResult runBatchComplianceAudit(RequestContext ctx, long workspaceId, long environmentId, Long subjectAreaId) {
-        var tables = modelingService.listModelTables(ctx.tenantId(), workspaceId).stream()
-                .filter(t -> t.latestPublishedVersion() > 0)
+        Map<Long, String> tableNames = modelingService.listTableNamesInWorkspace(tenantId, workspaceId);
+        if (tableNames.isEmpty()) {
+            return List.of();
+        }
+        Map<Long, EnvironmentView> envMap = envService.listEnvironments(tenantId, workspaceId).stream()
+                .collect(Collectors.toMap(EnvironmentView::id, e -> e));
+        List<PubEnvDeploymentEntity> rows = envDeploymentMapper.selectList(Wrappers.<PubEnvDeploymentEntity>lambdaQuery()
+                .eq(PubEnvDeploymentEntity::getTenantId, tenantId)
+                .in(PubEnvDeploymentEntity::getModelTableId, tableNames.keySet()));
+        return rows.stream()
+                .filter(d -> envMap.containsKey(d.getEnvironmentId()))
+                .sorted(Comparator.comparing(PubEnvDeploymentEntity::getModelTableId)
+                        .thenComparingInt(d -> envMap.get(d.getEnvironmentId()).sortOrder())
+                        .thenComparing(PubEnvDeploymentEntity::getEnvironmentId))
+                .map(d -> new EnvDeploymentView(
+                        d.getModelTableId(),
+                        d.getEnvironmentId(),
+                        envMap.get(d.getEnvironmentId()).envCode(),
+                        d.getDeployedVersionNo(),
+                        d.getDeploymentRevision(),
+                        d.getLastPublishPlanId(),
+                        d.getDeployedAt()))
                 .toList();
-
-        if (subjectAreaId != null) {
-            var allAreas = modelingService.listSubjectAreas(ctx.tenantId(), workspaceId);
-            Set<Long> allowed = new HashSet<>();
-            allowed.add(subjectAreaId);
-            boolean added = true;
-            while (added) {
-                added = false;
-                for (var sa : allAreas) {
-                    if (sa.parentId() != null && allowed.contains(sa.parentId()) && allowed.add(sa.id())) {
-                        added = true;
-                    }
-                }
-            }
-            tables = tables.stream()
-                    .filter(t -> t.subjectAreaId() != null && allowed.contains(t.subjectAreaId()))
-                    .toList();
-        }
-
-        List<ComplianceReportView> reports = new ArrayList<>();
-        List<String> errors = new ArrayList<>();
-        for (var t : tables) {
-            try {
-                reports.add(runComplianceAudit(ctx, workspaceId, t.id(), environmentId));
-            } catch (Exception ex) {
-                errors.add(t.tableName() + ": " + (ex.getMessage() != null ? ex.getMessage() : "稽核失败"));
-            }
-        }
-        return new BatchAuditResult(tables.size(), reports.size(), errors.size(), reports, errors);
     }
 
-    private void enforceSingleOwner(RequestContext ctx, long physicalInstanceId, String targetKey, long modelTableId, long environmentId) {
-        List<Long> owner = jdbcTemplate.queryForList("""
-                SELECT model_table_id FROM mdl_table_target_lock
-                WHERE tenant_id = ? AND physical_instance_id = ? AND canonical_target_key = ?
-                """, Long.class, ctx.tenantId(), physicalInstanceId, targetKey);
-        if (owner.isEmpty()) {
-            jdbcTemplate.update("""
-                    INSERT INTO mdl_table_target_lock
-                      (tenant_id, physical_instance_id, canonical_target_key, model_table_id, environment_id, created_by)
-                    VALUES (?, ?, ?, ?, ?, ?)
-                    """, ctx.tenantId(), physicalInstanceId, targetKey, modelTableId, environmentId, ctx.actorId());
-        } else if (owner.get(0) != modelTableId) {
-            throw new DomainException(HttpStatus.CONFLICT,
-                    "物理目标 [" + targetKey + "] 已被模型表 #" + owner.get(0) + " 独占纳管，禁止重复纳管");
-        }
+    private PublishPlanView toPublishPlanView(
+            long tenantId, PubPublishPlanEntity e, Map<Long, String> tableNames, Map<Long, EnvironmentView> envMap
+    ) {
+        EnvironmentView env = envMap.get(e.getEnvironmentId());
+        return new PublishPlanView(
+                e.getId(),
+                e.getModelTableId(),
+                tableNames.getOrDefault(e.getModelTableId(), "#" + e.getModelTableId()),
+                e.getModelVersionNo(),
+                e.getEnvironmentId(),
+                env != null ? env.envCode() : ("#" + e.getEnvironmentId()),
+                e.getCanonicalTargetKey(),
+                e.getMaxDataRisk(),
+                e.getMaxRuntimeImpact(),
+                e.getExecMode(),
+                e.getStatus(),
+                e.getCreatedAt(),
+                loadStatements(tenantId, e.getId(), false)
+        );
     }
 
     private long saveLiveSnapshot(long tenantId, long physicalInstanceId, long datasourceId, String targetKey, IntrospectResult res) {
@@ -1092,63 +1082,32 @@ public class PublishAndAuditService {
                 schemaJson = objectMapper.writeValueAsString(res.schema());
             } catch (Exception ignored) {}
         }
-        String finalJson = schemaJson;
-        KeyHolder kh = new GeneratedKeyHolder();
-        jdbcTemplate.update(conn -> {
-            PreparedStatement ps = conn.prepareStatement("""
-                    INSERT INTO pub_live_snapshot
-                      (tenant_id, physical_instance_id, datasource_id, canonical_target_key,
-                       introspect_state, schema_hash, canonical_schema_json, error_msg)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                    """, Statement.RETURN_GENERATED_KEYS);
-            ps.setLong(1, tenantId);
-            ps.setLong(2, physicalInstanceId);
-            ps.setLong(3, datasourceId);
-            ps.setString(4, targetKey);
-            ps.setString(5, res.state().name());
-            ps.setString(6, res.schemaHash());
-            ps.setString(7, finalJson);
-            ps.setString(8, res.errorMessage());
-            return ps;
-        }, kh);
-        return kh.getKey().longValue();
+        PubLiveSnapshotEntity entity = new PubLiveSnapshotEntity();
+        entity.setTenantId(tenantId);
+        entity.setPhysicalInstanceId(physicalInstanceId);
+        entity.setDatasourceId(datasourceId);
+        entity.setCanonicalTargetKey(targetKey);
+        entity.setIntrospectState(res.state().name());
+        entity.setSchemaHash(res.schemaHash());
+        entity.setCanonicalSchemaJson(schemaJson);
+        entity.setErrorMsg(res.errorMessage());
+        liveSnapshotMapper.insert(entity);
+        return entity.getId();
     }
 
-    private List<PublishStatementView> loadStatements(long tenantId, long planId) {
-        return jdbcTemplate.query("""
-                SELECT seq_no, ddl_sql, data_risk, runtime_impact, status
-                FROM pub_publish_statement WHERE tenant_id = ? AND publish_plan_id = ? ORDER BY seq_no ASC
-                """, (rs, r) -> new PublishStatementView(
-                rs.getInt("seq_no"), rs.getString("ddl_sql"), rs.getString("data_risk"),
-                rs.getString("runtime_impact"), rs.getString("status")
-        ), tenantId, planId);
-    }
-
-    private List<String> summarizeSchemaDrift(CanonicalTableSchema expected, CanonicalTableSchema live) {
-        List<String> diffs = new ArrayList<>();
-        if (expected == null || live == null) return diffs;
-        var expMap = expected.columns().stream().collect(Collectors.toMap(CanonicalTableSchema.CanonicalColumn::normalizedName, c -> c));
-        var liveMap = live.columns().stream().collect(Collectors.toMap(CanonicalTableSchema.CanonicalColumn::normalizedName, c -> c));
-        for (var lc : live.columns()) {
-            var ec = expMap.get(lc.normalizedName());
-            if (ec == null) {
-                diffs.add("线上新增列：" + lc.normalizedName() + " (" + lc.canonicalType() + ")");
-            } else if (!ec.canonicalType().equals(lc.canonicalType()) || ec.nullable() != lc.nullable()) {
-                diffs.add("列结构变化：" + lc.normalizedName() + " 模型(" + ec.canonicalType() + "," + (ec.nullable() ? "NULL" : "NOT NULL")
-                        + ") vs 线上(" + lc.canonicalType() + "," + (lc.nullable() ? "NULL" : "NOT NULL") + ")");
-            }
+    private List<PublishStatementView> loadStatements(long tenantId, long planId, boolean includeSql) {
+        var query = Wrappers.<PubPublishStatementEntity>lambdaQuery()
+                .eq(PubPublishStatementEntity::getTenantId, tenantId)
+                .eq(PubPublishStatementEntity::getPublishPlanId, planId)
+                .orderByAsc(PubPublishStatementEntity::getSeqNo);
+        if (!includeSql) {
+            query.select(PubPublishStatementEntity::getSeqNo, PubPublishStatementEntity::getDataRisk,
+                    PubPublishStatementEntity::getRuntimeImpact, PubPublishStatementEntity::getStatus);
         }
-        for (var ec : expected.columns()) {
-            if (!liveMap.containsKey(ec.normalizedName())) {
-                diffs.add("线上缺失列：" + ec.normalizedName() + " (" + ec.canonicalType() + ")");
-            }
-        }
-        return diffs;
+        return publishStatementMapper.selectList(query).stream()
+                .map(s -> new PublishStatementView(
+                        s.getSeqNo(), includeSql ? s.getDdlSql() : "", s.getDataRisk(), s.getRuntimeImpact(), s.getStatus()))
+                .toList();
     }
 
-    private String extractDbFromTargetKey(String targetKey) {
-        String stripped = targetKey.replace("mysql://", "");
-        int idx = stripped.indexOf('/');
-        return idx > 0 ? stripped.substring(0, idx) : stripped;
-    }
 }

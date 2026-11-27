@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.datamodeling.modeling.mapper.MdlSubjectAreaMapper">
+
+    <select id="listOrderedByParent"
+            resultType="com.datamodeling.modeling.model.entity.MdlSubjectAreaEntity">
+        SELECT id, tenant_id, workspace_id, parent_id, code, name, owner_id
+        FROM mdl_subject_area
+        WHERE tenant_id = #{tenantId}
+        ORDER BY COALESCE(parent_id, 0), id
+    </select>
+
+</mapper>

@@ -1,0 +1,128 @@
+package com.datamodeling.publish.service;
+
+import com.datamodeling.common.GlobalExceptionHandler.DomainException;
+import com.datamodeling.common.RoleGuard;
+import com.datamodeling.common.SecretCipher;
+import com.datamodeling.engine.mysql.Mysql8Dialect;
+import com.datamodeling.engine.mysql.Mysql8JdbcIntrospector.IntrospectResult;
+import com.datamodeling.engine.spi.CanonicalTableSchema;
+import com.datamodeling.engine.spi.CanonicalTableSchema.CanonicalColumn;
+import com.datamodeling.engine.spi.CanonicalTableSchema.CanonicalIndex;
+import com.datamodeling.engine.spi.CanonicalTableSchema.DefaultKind;
+import com.datamodeling.engine.spi.CanonicalTableSchema.IndexColumn;
+import com.datamodeling.engine.spi.EngineDialect.IntrospectState;
+import org.junit.jupiter.api.Test;
+
+import java.util.List;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+class UnmanagedIndexSafetyTest {
+
+    @Test
+    void indexedLiveTableCannotBePlannedAsIndexFree() {
+        var live = new CanonicalTableSchema("orders", "InnoDB", "utf8mb4", "utf8mb4_0900_ai_ci", "",
+                List.of(), List.of(), List.of(new CanonicalIndex("uk_order", true, List.of(new IndexColumn("id", null)))), null, null);
+        assertThatThrownBy(() -> PublishAndAuditService.ensureNoUnmanagedIndexes(live))
+                .isInstanceOf(DomainException.class);
+    }
+
+    @Test
+    void fulltextAndFunctionalIndexesAreBlockedFromPlanning() {
+        var schema = new CanonicalTableSchema("articles", "InnoDB", "utf8mb4", "utf8mb4_0900_ai_ci", "",
+                List.of(), List.of("id"), List.of(), null, null);
+        var live = new IntrospectResult(IntrospectState.EXISTS, schema, "hash", null,
+                List.of("ft_content (FULLTEXT)", "idx_lower_title (FUNCTIONAL)"));
+        assertThatThrownBy(() -> PublishAndAuditService.ensureNoUnmanagedIndexes(live))
+                .isInstanceOf(DomainException.class)
+                .hasMessageContaining("ft_content (FULLTEXT)");
+    }
+
+    @Test
+    void varcharDefaultStartingWithCurrentTimestampStaysLiteral() {
+        Mysql8Dialect dialect = new Mysql8Dialect();
+        CanonicalColumn col = dialect.canonicalizeRawColumn(
+                "label", "varchar(64)", false, "CURRENT_TIMESTAMP_TAG", "",
+                "utf8mb4", "utf8mb4_0900_ai_ci", "utf8mb4", "utf8mb4_0900_ai_ci", "", 1);
+        assertThat(col.defaultKind()).isEqualTo(DefaultKind.LITERAL);
+        assertThat(col.defaultValue()).isEqualTo("CURRENT_TIMESTAMP_TAG");
+    }
+
+    @Test
+    void textLiteralDefaultIsRejectedByMysql8Dialect() {
+        Mysql8Dialect dialect = new Mysql8Dialect();
+        CanonicalColumn textCol = new CanonicalColumn(
+                "memo", "text", false, true, DefaultKind.LITERAL, "abc",
+                false, false, null, null, "", 1);
+        CanonicalTableSchema target = new CanonicalTableSchema(
+                "t_text", "InnoDB", "utf8mb4", "utf8mb4_0900_ai_ci", "",
+                List.of(textCol), List.of(), List.of(), null, null);
+        assertThatThrownBy(() -> dialect.planDiff("dw_dev", null, target))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("不支持");
+    }
+
+    @Test
+    void tableCollationMismatchThrowsExplicitErrorInsteadOfEmptyPlan() {
+        Mysql8Dialect dialect = new Mysql8Dialect();
+        CanonicalColumn id = new CanonicalColumn(
+                "id", "bigint", false, false, DefaultKind.NONE, null,
+                true, false, null, null, "", 1);
+        CanonicalTableSchema live = new CanonicalTableSchema(
+                "t_col", "InnoDB", "utf8mb4", "utf8mb4_general_ci", "",
+                List.of(id), List.of("id"), List.of(), 10L, 1024L);
+        CanonicalTableSchema target = new CanonicalTableSchema(
+                "t_col", "InnoDB", "utf8mb4", "utf8mb4_0900_ai_ci", "",
+                List.of(id), List.of("id"), List.of(), null, null);
+        assertThatThrownBy(() -> dialect.planDiff("dw_dev", live, target))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("排序规则");
+    }
+
+    @Test
+    void secretCipherRejectsFallbackInStrictModeAndSupportsKeyRotation() {
+        String devKey = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=";
+        String prodKey = "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVowMTIzNDU=";
+
+        assertThatThrownBy(() -> new SecretCipher(devKey, "", "v1", true))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("内置默认");
+
+        SecretCipher oldCipher = new SecretCipher(devKey, "", "v1", false);
+        String oldEncrypted = oldCipher.encrypt("s3cr3t-pwd");
+
+        SecretCipher rotatedCipher = new SecretCipher(prodKey, devKey, "v2", true);
+        assertThat(rotatedCipher.decrypt(oldEncrypted)).isEqualTo("s3cr3t-pwd");
+        String newEncrypted = rotatedCipher.encrypt("new-pwd");
+        assertThat(rotatedCipher.decrypt(newEncrypted)).isEqualTo("new-pwd");
+    }
+
+    @Test
+    void roleGuardEnforcesSingleWorkspaceBoundaryInV1() {
+        RoleGuard.requireSingleWorkspaceBoundary(1L);
+        assertThatThrownBy(() -> RoleGuard.requireSingleWorkspaceBoundary(2L))
+                .isInstanceOf(DomainException.class)
+                .hasMessageContaining("单工作空间");
+    }
+
+    @Test
+    void parsesFrozenTargetKeyForQuarantineClear() {
+        FrozenMysqlTarget target = FrozenMysqlTarget.parse("mysql://dw_prod/old_order_tbl");
+        assertThat(target).isEqualTo(new FrozenMysqlTarget("dw_prod", "old_order_tbl"));
+    }
+
+    @Test
+    void detectsCommentPrefixedAndMultilineActiveDdlOnTable() {
+        assertThat(com.datamodeling.engine.mysql.Mysql8JdbcIntrospector.isDdlStatementOnTable(
+                "/* change-123 */ ALTER TABLE `orders` ADD COLUMN x INT", "orders")).isTrue();
+        assertThat(com.datamodeling.engine.mysql.Mysql8JdbcIntrospector.isDdlStatementOnTable(
+                "-- ticket 456\nALTER\nTABLE orders DROP COLUMN y", "orders")).isTrue();
+        assertThat(com.datamodeling.engine.mysql.Mysql8JdbcIntrospector.isDdlStatementOnTable(
+                "# hotfix\nCREATE INDEX idx_a ON orders(a)", "orders")).isTrue();
+        assertThat(com.datamodeling.engine.mysql.Mysql8JdbcIntrospector.isDdlStatementOnTable(
+                "/* read */ SELECT * FROM orders", "orders")).isFalse();
+        assertThat(com.datamodeling.engine.mysql.Mysql8JdbcIntrospector.isActiveDdlSession(
+                "Waiting for table metadata lock", "SELECT * FROM orders", "orders")).isTrue();
+    }
+}

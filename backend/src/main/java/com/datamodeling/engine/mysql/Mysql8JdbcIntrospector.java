@@ -36,8 +36,13 @@ public class Mysql8JdbcIntrospector {
             IntrospectState state,
             CanonicalTableSchema schema,
             String schemaHash,
-            String errorMessage
-    ) {}
+            String errorMessage,
+            List<String> unmanagedIndexes
+    ) {
+        public IntrospectResult(IntrospectState state, CanonicalTableSchema schema, String schemaHash, String errorMessage) {
+            this(state, schema, schemaHash, errorMessage, List.of());
+        }
+    }
 
     public ProbeResult probeConnection(String host, int port, String username, String password) {
         long start = System.currentTimeMillis();
@@ -93,6 +98,12 @@ public class Mysql8JdbcIntrospector {
                 ps.setString(2, physicalTable);
                 try (ResultSet rs = ps.executeQuery()) {
                     if (!rs.next()) {
+                        // A visible schema can still contain tables hidden by table-level grants.
+                        // Only conclude absence when the account has schema-wide or global SELECT.
+                        if (!hasSchemaWideMetadataVisibility(conn, physicalDb)) {
+                            return new IntrospectResult(IntrospectState.INTROSPECTION_UNKNOWN, null, null,
+                                    "Cannot establish schema-wide table visibility; target may be hidden by privileges");
+                        }
                         return new IntrospectResult(IntrospectState.TARGET_NOT_EXISTS, null, null, null);
                     }
                     tableType = rs.getString("TABLE_TYPE");
@@ -107,6 +118,10 @@ public class Mysql8JdbcIntrospector {
             if (!"BASE TABLE".equalsIgnoreCase(tableType)) {
                 return new IntrospectResult(IntrospectState.INTROSPECTION_UNKNOWN, null, null,
                         "Target object is '" + tableType + "', not a managed BASE TABLE");
+            }
+            if (!"InnoDB".equalsIgnoreCase(engine)) {
+                return new IntrospectResult(IntrospectState.INTROSPECTION_UNKNOWN, null, null,
+                        "Target table engine is '" + engine + "', only InnoDB tables are managed");
             }
 
             String tableCharset = extractCharsetFromCollation(tableCollation);
@@ -145,10 +160,11 @@ public class Mysql8JdbcIntrospector {
                         "Failed to read columns for target table (possible permission restriction)");
             }
 
-            // 4. Read primary key & B-Tree secondary indexes
+            // 4. Read primary key, B-Tree secondary indexes, and track any unmanaged indexes (FULLTEXT/SPATIAL/functional)
             List<String> pkCols = new ArrayList<>();
             Map<String, Boolean> idxUnique = new LinkedHashMap<>();
             Map<String, List<IndexColumn>> idxCols = new LinkedHashMap<>();
+            Set<String> unmanagedIndexes = new LinkedHashSet<>();
             try (PreparedStatement ps = conn.prepareStatement("""
                     SELECT INDEX_NAME, NON_UNIQUE, COLUMN_NAME, SUB_PART, INDEX_TYPE
                     FROM INFORMATION_SCHEMA.STATISTICS
@@ -162,7 +178,10 @@ public class Mysql8JdbcIntrospector {
                         String idxName = rs.getString("INDEX_NAME");
                         String idxType = rs.getString("INDEX_TYPE");
                         String colName = rs.getString("COLUMN_NAME");
-                        if (colName == null) continue; // functional index unmanaged in Phase 1
+                        if (colName == null) {
+                            unmanagedIndexes.add(idxName + " (FUNCTIONAL)");
+                            continue;
+                        }
                         String normCol = colName.toLowerCase(Locale.ROOT);
                         if ("PRIMARY".equalsIgnoreCase(idxName)) {
                             pkCols.add(normCol);
@@ -172,6 +191,8 @@ public class Mysql8JdbcIntrospector {
                             Integer subPart = rs.getObject("SUB_PART", Integer.class);
                             idxCols.computeIfAbsent(normIdx, k -> new ArrayList<>())
                                     .add(new IndexColumn(normCol, subPart));
+                        } else {
+                            unmanagedIndexes.add(idxName + " (" + (idxType == null ? "UNMANAGED" : idxType) + ")");
                         }
                     }
                 }
@@ -197,9 +218,26 @@ public class Mysql8JdbcIntrospector {
                     tableRows,
                     dataLength
             );
-            return new IntrospectResult(IntrospectState.EXISTS, schema, schema.computeSchemaHash(), null);
+            return new IntrospectResult(IntrospectState.EXISTS, schema, schema.computeSchemaHash(), null,
+                    List.copyOf(unmanagedIndexes));
         } catch (Exception e) {
             return new IntrospectResult(IntrospectState.INTROSPECTION_UNKNOWN, null, null, e.getMessage());
+        }
+    }
+
+    private boolean hasSchemaWideMetadataVisibility(Connection conn, String database) throws SQLException {
+        String grantee = "CONCAT(QUOTE(SUBSTRING_INDEX(CURRENT_USER(), '@', 1)), '@', "
+                + "QUOTE(SUBSTRING_INDEX(CURRENT_USER(), '@', -1)))";
+        String sql = "SELECT 1 FROM INFORMATION_SCHEMA.USER_PRIVILEGES WHERE GRANTEE = " + grantee
+                + " AND PRIVILEGE_TYPE = 'SELECT' UNION ALL SELECT 1 FROM INFORMATION_SCHEMA.SCHEMA_PRIVILEGES "
+                + "WHERE GRANTEE = " + grantee
+                + " AND (TABLE_SCHEMA = ? OR REPLACE(TABLE_SCHEMA, '\\\\_', '_') = ?) AND PRIVILEGE_TYPE = 'SELECT' LIMIT 1";
+        try (PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, database);
+            ps.setString(2, database);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next();
+            }
         }
     }
 
@@ -231,6 +269,144 @@ public class Mysql8JdbcIntrospector {
             return result;
         } catch (Exception e) {
             throw new IllegalStateException("Failed to list tables in schema " + physicalDb + ": " + e.getMessage(), e);
+        }
+    }
+
+    public boolean hasActiveDdlOnTable(String host, int port, String username, String password,
+                                       String physicalDb, String physicalTable) {
+        String url = buildJdbcUrl(host, port, "information_schema");
+        try (Connection conn = DriverManager.getConnection(url, username, password)) {
+            // Without global PROCESS privilege, PROCESSLIST silently hides sessions owned by other accounts.
+            if (!hasGlobalProcessPrivilege(conn)) {
+                throw new IllegalStateException(
+                        "当前数据源账号缺少全局 PROCESS 权限，无法确认其他会话是否存在未结束 DDL，保持隔离保护");
+            }
+            // Layer 1: Check MySQL 8 performance_schema.metadata_locks for any active exclusive/upgradable table lock
+            if (hasActiveMetadataLock(conn, physicalDb, physicalTable)) {
+                return true;
+            }
+            // Layer 2: Check INFORMATION_SCHEMA.PROCESSLIST after stripping SQL comments (handles /* ... */ ALTER TABLE ...)
+            try (PreparedStatement ps = conn.prepareStatement("""
+                    SELECT STATE, INFO FROM INFORMATION_SCHEMA.PROCESSLIST
+                    WHERE ID <> CONNECTION_ID()
+                      AND COMMAND <> 'Sleep'
+                      AND (DB = ? OR (INFO IS NOT NULL AND LOWER(INFO) LIKE CONCAT('%', LOWER(?), '%')))
+                    """)) {
+                ps.setString(1, physicalDb);
+                ps.setString(2, physicalTable);
+                try (ResultSet rs = ps.executeQuery()) {
+                    String tblLower = physicalTable.toLowerCase(Locale.ROOT);
+                    while (rs.next()) {
+                        String state = rs.getString("STATE");
+                        String info = rs.getString("INFO");
+                        if (isActiveDdlSession(state, info, tblLower)) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            return false;
+        } catch (IllegalStateException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new IllegalStateException("无法核查目标库活动 DDL 会话: " + e.getMessage(), e);
+        }
+    }
+
+    private boolean hasActiveMetadataLock(Connection conn, String physicalDb, String physicalTable) {
+        // Fail-closed: verify performance_schema and MDL instrumentation are enabled before trusting empty lock results.
+        try {
+            if (!isMetadataLockMonitoringEnabled(conn)) {
+                throw new IllegalStateException(
+                        "目标库未开启 performance_schema 或 MDL 锁采集（wait/lock/metadata/sql/mdl），无法排除存储过程/隐式会话中的活动 DDL，保持隔离保护");
+            }
+            try (PreparedStatement ps = conn.prepareStatement("""
+                    SELECT 1 FROM performance_schema.metadata_locks
+                    WHERE OBJECT_TYPE = 'TABLE'
+                      AND OBJECT_SCHEMA = ?
+                      AND OBJECT_NAME = ?
+                      AND LOCK_TYPE IN ('EXCLUSIVE', 'SHARED_NO_WRITE', 'SHARED_UPGRADABLE')
+                      AND OWNER_THREAD_ID <> PS_CURRENT_THREAD_ID()
+                    LIMIT 1
+                    """)) {
+                ps.setString(1, physicalDb);
+                ps.setString(2, physicalTable);
+                try (ResultSet rs = ps.executeQuery()) {
+                    return rs.next();
+                }
+            }
+        } catch (IllegalStateException e) {
+            throw e;
+        } catch (SQLException e) {
+            throw new IllegalStateException(
+                    "无法可靠读取 performance_schema.metadata_locks（可能缺少 SELECT 权限或性能模式受限），保持隔离保护: " + e.getMessage(), e);
+        }
+    }
+
+    private boolean isMetadataLockMonitoringEnabled(Connection conn) throws SQLException {
+        boolean pfsOn = false;
+        try (PreparedStatement ps = conn.prepareStatement("SHOW VARIABLES LIKE 'performance_schema'");
+             ResultSet rs = ps.executeQuery()) {
+            if (rs.next()) {
+                pfsOn = "ON".equalsIgnoreCase(rs.getString(2));
+            }
+        }
+        if (!pfsOn) {
+            return false;
+        }
+        try (PreparedStatement ps = conn.prepareStatement(
+                "SELECT ENABLED FROM performance_schema.setup_instruments WHERE NAME = 'wait/lock/metadata/sql/mdl' LIMIT 1");
+             ResultSet rs = ps.executeQuery()) {
+            return rs.next() && "YES".equalsIgnoreCase(rs.getString("ENABLED"));
+        }
+    }
+
+    public static boolean isActiveDdlSession(String state, String rawSql, String tableNameLower) {
+        if (state != null) {
+            String st = state.toLowerCase(Locale.ROOT);
+            if (st.contains("metadata lock") || st.contains("altering")
+                    || st.contains("copy to tmp table") || st.contains("creating table")) {
+                if (rawSql == null || rawSql.toLowerCase(Locale.ROOT).contains(tableNameLower)) {
+                    return true;
+                }
+            }
+        }
+        return isDdlStatementOnTable(rawSql, tableNameLower);
+    }
+
+    public static boolean isDdlStatementOnTable(String rawSql, String tableNameLower) {
+        if (rawSql == null || rawSql.isBlank()) return false;
+        String stripped = stripLeadingSqlComments(rawSql).toUpperCase(Locale.ROOT);
+        boolean isDdl = stripped.matches("(?s)^(ALTER|CREATE|DROP|RENAME|TRUNCATE|OPTIMIZE)\\s+.*");
+        return isDdl && rawSql.toLowerCase(Locale.ROOT).contains(tableNameLower);
+    }
+
+    static String stripLeadingSqlComments(String sql) {
+        String s = sql.trim();
+        while (!s.isEmpty()) {
+            if (s.startsWith("/*")) {
+                int end = s.indexOf("*/", 2);
+                if (end < 0) return "";
+                s = s.substring(end + 2).trim();
+            } else if (s.startsWith("--") || s.startsWith("#")) {
+                int nl = s.indexOf('\n');
+                if (nl < 0) return "";
+                s = s.substring(nl + 1).trim();
+            } else {
+                break;
+            }
+        }
+        return s;
+    }
+
+    private boolean hasGlobalProcessPrivilege(Connection conn) throws SQLException {
+        String grantee = "CONCAT(QUOTE(SUBSTRING_INDEX(CURRENT_USER(), '@', 1)), '@', "
+                + "QUOTE(SUBSTRING_INDEX(CURRENT_USER(), '@', -1)))";
+        String sql = "SELECT 1 FROM INFORMATION_SCHEMA.USER_PRIVILEGES WHERE GRANTEE = " + grantee
+                + " AND PRIVILEGE_TYPE = 'PROCESS' LIMIT 1";
+        try (PreparedStatement ps = conn.prepareStatement(sql);
+             ResultSet rs = ps.executeQuery()) {
+            return rs.next();
         }
     }
 

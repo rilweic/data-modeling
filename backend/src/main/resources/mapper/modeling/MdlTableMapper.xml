@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.datamodeling.modeling.mapper.MdlTableMapper">
+
+    <select id="listModelTableRows"
+            resultType="com.datamodeling.modeling.mapper.MdlTableMapper$ModelTableJoinRow">
+        SELECT t.id, t.workspace_id, t.subject_area_id, t.layer_id, l.code AS layer_code,
+               t.engine_type, t.logical_db_name, t.table_name, t.cn_name, t.table_type,
+               t.latest_published_version, t.status
+        FROM mdl_table t
+        JOIN mdl_layer l ON l.id = t.layer_id
+        WHERE t.tenant_id = #{tenantId} AND t.workspace_id = #{workspaceId}
+        ORDER BY t.id DESC
+    </select>
+
+    <select id="selectLatestPublishedVersionForUpdate" resultType="java.lang.Integer">
+        SELECT latest_published_version
+        FROM mdl_table
+        WHERE tenant_id = #{tenantId} AND id = #{modelTableId}
+        FOR UPDATE
+    </select>
+
+</mapper>

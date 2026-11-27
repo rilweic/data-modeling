@@ -34,9 +34,19 @@ export interface UserSummaryView {
   createdAt: string
 }
 
+export interface ApprovalConfigView {
+  requirePublishApproval: boolean
+  requireApprovalForControlled: boolean
+  requireApprovalForProd: boolean
+  requireStandardApproval: boolean
+}
+
 export const governanceApi = {
   listApprovals: (status?: string) =>
     apiRequest<ApprovalView[]>(`/api/v1/approvals${status ? `?status=${status}` : ''}`),
+  getApprovalConfig: () => apiRequest<ApprovalConfigView>('/api/v1/approvals/config'),
+  updateApprovalConfig: (payload: ApprovalConfigView) =>
+    apiRequest<ApprovalConfigView>('/api/v1/approvals/config', { method: 'PUT', body: JSON.stringify(payload) }),
   createApproval: (payload: { resourceType: string; resourceId: string; title: string }) =>
     apiRequest<ApprovalView>('/api/v1/approvals', { method: 'POST', body: JSON.stringify(payload) }),
   decideApproval: (id: number, approve: boolean, comment?: string) =>

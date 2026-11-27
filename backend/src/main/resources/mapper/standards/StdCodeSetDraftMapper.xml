@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.datamodeling.standards.mapper.StdCodeSetDraftMapper">
+
+    <select id="selectDraftWithCode"
+            resultType="com.datamodeling.standards.mapper.StdCodeSetDraftMapper$CodeSetDraftJoinRow">
+        SELECT c.id, c.code, d.name, d.change_summary, d.items_json, d.lock_version
+        FROM std_code_set c
+        JOIN std_code_set_draft d ON d.code_set_id = c.id
+        WHERE c.tenant_id = #{tenantId} AND c.id = #{codeSetId}
+        LIMIT 1
+    </select>
+
+    <update id="updateDraftOptimistic">
+        UPDATE std_code_set_draft
+        SET name = #{name},
+            change_summary = #{changeSummary},
+            items_json = #{itemsJson},
+            lock_version = lock_version + 1,
+            updated_by = #{updatedBy}
+        WHERE tenant_id = #{tenantId}
+          AND code_set_id = #{codeSetId}
+          AND lock_version = #{expectedLockVersion}
+    </update>
+
+</mapper>

@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.datamodeling.modeling.mapper.MdlTableVersionMapper">
+
+    <select id="listVersionsInWorkspace"
+            resultType="com.datamodeling.modeling.model.entity.MdlTableVersionEntity">
+        SELECT v.id, v.tenant_id, v.model_table_id, v.version_no, v.change_type, v.subject_area_id, v.layer_id,
+               v.engine_type, v.logical_db_name, v.table_name, v.cn_name, v.table_type, v.biz_description,
+               v.db_comment, v.canonical_schema_hash, v.published_by, v.published_at
+        FROM mdl_table_version v
+        JOIN mdl_table t ON t.id = v.model_table_id AND t.tenant_id = v.tenant_id
+        WHERE v.tenant_id = #{tenantId}
+          AND t.workspace_id = #{workspaceId}
+          AND v.model_table_id = #{modelTableId}
+        ORDER BY v.version_no DESC
+    </select>
+
+</mapper>

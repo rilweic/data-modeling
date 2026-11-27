@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.datamodeling.standards.mapper.StdDataElementDraftMapper">
+
+    <select id="selectDraftWithCode"
+            resultType="com.datamodeling.standards.mapper.StdDataElementDraftMapper$DataElementDraftJoinRow">
+        SELECT e.id, e.code, d.subject_area_id, d.cn_name, d.en_name, d.logical_type,
+               d.length_val, d.scale_val, d.nullable_default, d.default_value,
+               d.code_set_id, d.code_set_version, d.classification_id, d.change_summary, d.lock_version
+        FROM std_data_element e
+        JOIN std_data_element_draft d ON d.data_element_id = e.id
+        WHERE e.tenant_id = #{tenantId} AND e.id = #{dataElementId}
+        LIMIT 1
+    </select>
+
+    <update id="updateDraftOptimistic">
+        UPDATE std_data_element_draft
+        SET subject_area_id = #{subjectAreaId},
+            cn_name = #{cnName},
+            en_name = #{enName},
+            logical_type = #{logicalType},
+            length_val = #{lengthVal},
+            scale_val = #{scaleVal},
+            nullable_default = #{nullableDefault},
+            default_value = #{defaultValue},
+            code_set_id = #{codeSetId},
+            code_set_version = #{codeSetVersion},
+            classification_id = #{classificationId},
+            change_summary = #{changeSummary},
+            lock_version = lock_version + 1,
+            updated_by = #{updatedBy}
+        WHERE tenant_id = #{tenantId}
+          AND data_element_id = #{dataElementId}
+          AND lock_version = #{expectedLockVersion}
+    </update>
+
+</mapper>

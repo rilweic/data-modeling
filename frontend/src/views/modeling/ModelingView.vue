@@ -555,7 +555,7 @@ async function bindDataElement(col: ModelColumnInput, deId: number | null) {
 
 async function saveDraft(andPublish = false) {
   if (!form.tableName.trim() || !form.cnName.trim()) {
-    ElMessage.warning('请填写物理表名与中文名')
+    ElMessage.warning('请填写模型表名与中文名')
     return
   }
   if (missingOverrideCount.value > 0) {
@@ -890,7 +890,7 @@ onMounted(load)
             <el-option value="WIDE" label="汇总宽表" />
           </el-select>
         </el-form-item>
-        <el-form-item label="物理表名" required>
+        <el-form-item label="模型表名" required>
           <el-input v-model="form.tableName" placeholder="如：dwd_trd_order_di" style="width: 220px" />
         </el-form-item>
         <el-form-item label="中文名" required>

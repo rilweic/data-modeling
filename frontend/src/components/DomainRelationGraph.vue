@@ -233,13 +233,13 @@ function relationTypeLabel(t: string) {
     <div v-if="relevantRelations.length" class="rel-table-wrap">
       <div class="rel-table-title">当前域逻辑关联清单（{{ relevantRelations.length }} 条）</div>
       <el-table :data="relevantRelations" size="small">
-        <el-table-column label="源表字段" min-width="200">
+        <el-table-column label="源模型字段" min-width="200">
           <template #default="{ row }"><code>{{ row.sourceTableName }}.{{ row.sourceColName }}</code></template>
         </el-table-column>
         <el-table-column label="关系类型" width="130">
           <template #default="{ row }"><el-tag size="small" effect="light">{{ relationTypeLabel(row.relationType) }}</el-tag></template>
         </el-table-column>
-        <el-table-column label="目标表字段（关联维度）" min-width="200">
+        <el-table-column label="目标模型字段（关联维度）" min-width="200">
           <template #default="{ row }"><code>{{ row.targetTableName }}.{{ row.targetColName }}</code></template>
         </el-table-column>
         <el-table-column label="操作" width="84">

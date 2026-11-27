@@ -9,6 +9,8 @@ import com.datamodeling.engine.spi.CanonicalTableSchema.CanonicalColumn;
 import com.datamodeling.engine.spi.CanonicalTableSchema.CanonicalIndex;
 import com.datamodeling.engine.spi.CanonicalTableSchema.IndexColumn;
 import com.datamodeling.engine.spi.EngineDialect.*;
+import com.datamodeling.iam.service.EnvironmentService;
+import com.datamodeling.iam.service.GovernanceAndUserService;
 import com.datamodeling.modeling.service.ModelingService;
 import com.datamodeling.modeling.service.ModelingService.ModelColumnInput;
 import com.datamodeling.modeling.service.ModelingService.ModelDraftView;
@@ -45,6 +47,12 @@ class SecurityAndCorrectnessRegressionTest {
 
     @Autowired
     private StandardUpgradeService upgradeService;
+
+    @Autowired
+    private EnvironmentService envService;
+
+    @Autowired
+    private GovernanceAndUserService governanceService;
 
     @Autowired
     private DeploymentPointerService deploymentPointerService;
@@ -138,17 +146,116 @@ class SecurityAndCorrectnessRegressionTest {
     }
 
     @Test
+    void compatibleDecimalUpgradePreservesOverriddenIntegerDigits() {
+        RequestContext ctx = new RequestContext(1L, "reg-tester", RoleGuard.TENANT_ADMIN);
+        var element = dataElementService.createDataElement(ctx, "DE_REG_AMOUNT",
+                new DataElementDraftCommand(null, "金额", "amount", "DECIMAL", 10, 2, true, null, null, null, null, "v1"));
+        long id = element.dataElementId();
+        dataElementService.publish(ctx, id);
+        var col = new ModelColumnInput(1, "amount", "金额", "decimal(12,2)", 12, 2,
+                false, true, false, false, "NONE", null, false, "", "", id, 1, null, "保留十位整数");
+        var table = modelingService.createModelTable(ctx, 1L, 1L, 2L, "dw_core", "dwd_decimal_override",
+                "金额", "FACT", "", "", List.of(col));
+        dataElementService.saveDraft(ctx, id, new DataElementDraftCommand(null, "金额", "amount", "DECIMAL",
+                12, 4, true, null, null, null, null, "v2"), dataElementService.getDraft(1L, id).lockVersion());
+        dataElementService.publish(ctx, id);
+        upgradeService.batchUpgrade(ctx, id, List.of(table.modelTableId()));
+        var upgraded = modelingService.getDraft(1L, table.modelTableId()).columns().get(0);
+        assertThat(upgraded.dataElementVersion()).isEqualTo(2);
+        assertThat(upgraded.lengthVal()).isEqualTo(14);
+        assertThat(upgraded.scaleVal()).isEqualTo(4);
+        assertThat(upgraded.physicalType()).isEqualTo("decimal(14,4)");
+    }
+
+    @Test
     void deploymentPointerServiceEnforcesAtomicOptimisticConcurrency() {
-        long fakeTableId = 999991L;
+        RequestContext ctx = new RequestContext(1L, "ptr-tester", RoleGuard.TENANT_ADMIN);
+        var ds = envService.createMysqlDatasource(ctx, 1L, "ptr-ds", "localhost", 13306, "root", "root");
+        var mapV1 = envService.upsertDbMapping(ctx, 1L, 1L, "MYSQL", "dw_ptr_test", ds.id(), "dw_ptr_s1");
+        ModelColumnInput pk = new ModelColumnInput(1, "id", "主键", "bigint", null, null, false, false, true, false,
+                "NONE", null, false, "", "", null, null, null, "");
+        ModelDraftView tbl = modelingService.createModelTable(ctx, 1L, 1L, 1L, "dw_ptr_test", "ods_ptr_occ", "并发指针测试", "NORMAL", "", "", List.of(pk));
+        long tableId = tbl.modelTableId();
         long envId = 1L;
+        int mVer1 = mapV1.mappingVersion();
+
+        // Stale mapping version on initial INSERT must be rejected atomically!
+        assertThat(deploymentPointerService.tryAdvancePointer(1L, tableId, envId, 0, mVer1 + 99, 1, "h1", 1000L)).isFalse();
         // First insert succeeds (rev 0 -> 1)
-        assertThat(deploymentPointerService.tryAdvancePointer(1L, fakeTableId, envId, 0, 1, 1, "h1", 1001L)).isTrue();
+        assertThat(deploymentPointerService.tryAdvancePointer(1L, tableId, envId, 0, mVer1, 1, "h1", 1001L)).isTrue();
         // Concurrent second insert with expectedBaseRevision=0 fails cleanly!
-        assertThat(deploymentPointerService.tryAdvancePointer(1L, fakeTableId, envId, 0, 1, 1, "h1", 1002L)).isFalse();
+        assertThat(deploymentPointerService.tryAdvancePointer(1L, tableId, envId, 0, mVer1, 1, "h1", 1002L)).isFalse();
         // Valid advance rev 1 -> 2 succeeds
-        assertThat(deploymentPointerService.tryAdvancePointer(1L, fakeTableId, envId, 1, 1, 2, "h2", 1003L)).isTrue();
+        assertThat(deploymentPointerService.tryAdvancePointer(1L, tableId, envId, 1, mVer1, 2, "h2", 1003L)).isTrue();
         // Stale advance with rev 1 fails!
-        assertThat(deploymentPointerService.tryAdvancePointer(1L, fakeTableId, envId, 1, 1, 1, "h1", 1004L)).isFalse();
-        assertThat(deploymentPointerService.load(1L, fakeTableId, envId).deployedVersionNo()).isEqualTo(2);
+        assertThat(deploymentPointerService.tryAdvancePointer(1L, tableId, envId, 1, mVer1, 1, "h1", 1004L)).isFalse();
+
+        // After MYSQL mapping advances to mVer2, even if another engine (POSTGRES) has mapping_version=mVer1 on the same logicalDb,
+        // stale MYSQL plan pinned to mVer1 MUST NOT advance pointer!
+        envService.upsertDbMapping(ctx, 1L, 1L, "POSTGRES", "dw_ptr_test", ds.id(), "pg_s1");
+        var mapV2 = envService.upsertDbMapping(ctx, 1L, 1L, "MYSQL", "dw_ptr_test", ds.id(), "dw_ptr_s2");
+        assertThat(deploymentPointerService.tryAdvancePointer(1L, tableId, envId, 2, mVer1, 3, "h3", 1005L)).isFalse();
+        // New plan pinned to mVer2 succeeds!
+        assertThat(deploymentPointerService.tryAdvancePointer(1L, tableId, envId, 2, mapV2.mappingVersion(), 3, "h3", 1006L)).isTrue();
+        assertThat(deploymentPointerService.load(1L, tableId, envId).deployedVersionNo()).isEqualTo(3);
+    }
+
+    @Test
+    void strictLayerBlocksEmbeddedParenthesesBypassAndUpgradeIsPerColumn() {
+        RequestContext ctx = new RequestContext(1L, "sec-tester", RoleGuard.TENANT_ADMIN);
+
+        // 1. Embedded physicalType='varchar(1)' with lengthVal=100 MUST NOT bypass STRING(100) check
+        DataElementDraftView deDraft = dataElementService.createDataElement(ctx, "DE_BYPASS_TEST",
+                new DataElementDraftCommand(null, "绕过测试", "bypass_str", "STRING", 100, null, true, null, null, null, null, "v1"));
+        DataElementVersionSnapshot deV1 = dataElementService.publish(ctx, deDraft.dataElementId());
+
+        ModelColumnInput bypassCol = new ModelColumnInput(1, "col_bypass", "绕过列", "varchar(1)", 100, null,
+                false, true, false, false, "NONE", null, false, "", "", deV1.dataElementId(), 1, null, "");
+        assertThatThrownBy(() -> modelingService.createModelTable(
+                ctx, 1L, 1L, 2L, "dw_core", "dwd_bypass_fail", "绕过测试表", "FACT", "", "", List.of(bypassCol)))
+                .isInstanceOf(DomainException.class);
+
+        // 2. Same table has Col A pinned to v1 (breaking to v3: 100->50->80 is shrink from 100->80!)
+        //    and Col B pinned to v2 (compatible to v3: 50->80 is widen!)
+        //    Batch upgrade must ONLY upgrade Col B and NEVER touch breaking Col A!
+        dataElementService.saveDraft(ctx, deDraft.dataElementId(),
+                new DataElementDraftCommand(null, "绕过测试", "bypass_str", "STRING", 50, null, true, null, null, null, null, "v2"),
+                deDraft.lockVersion());
+        dataElementService.publish(ctx, deDraft.dataElementId()); // v2: length=50
+
+        ModelColumnInput colA = new ModelColumnInput(1, "col_a", "列A", "varchar", 100, null,
+                false, true, false, false, "NONE", null, false, "", "", deV1.dataElementId(), 1, null, "");
+        ModelColumnInput colB = new ModelColumnInput(2, "col_b", "列B", "varchar", 50, null,
+                false, true, false, false, "NONE", null, false, "", "", deV1.dataElementId(), 2, null, "");
+        ModelDraftView tbl = modelingService.createModelTable(
+                ctx, 1L, 1L, 2L, "dw_core", "dwd_per_col_upg", "按列升级测试表", "FACT", "", "", List.of(colA, colB));
+
+        DataElementDraftView deDraft2 = dataElementService.getDraft(1L, deDraft.dataElementId());
+        dataElementService.saveDraft(ctx, deDraft.dataElementId(),
+                new DataElementDraftCommand(null, "绕过测试", "bypass_str", "STRING", 80, null, true, null, null, null, null, "v3"),
+                deDraft2.lockVersion());
+        dataElementService.publish(ctx, deDraft.dataElementId()); // v3: length=80 (v1->v3 breaking 100->80, v2->v3 widen 50->80)
+
+        var res = upgradeService.batchUpgrade(ctx, deDraft.dataElementId(), List.of(tbl.modelTableId()));
+        assertThat(res.upgradedTables()).isEqualTo(1);
+        assertThat(res.skippedBreakingTables()).anyMatch(s -> s.contains("col_a"));
+
+        ModelDraftView after = modelingService.getDraft(1L, tbl.modelTableId());
+        var afterA = after.columns().stream().filter(c -> c.colName().equals("col_a")).findFirst().orElseThrow();
+        var afterB = after.columns().stream().filter(c -> c.colName().equals("col_b")).findFirst().orElseThrow();
+        assertThat(afterA.dataElementVersion()).isEqualTo(1); // MUST remain v1!
+        assertThat(afterB.dataElementVersion()).isEqualTo(3); // Upgraded to v3!
+        assertThat(afterB.lengthVal()).isEqualTo(80);
+
+        // 3. VIEWER audit log masking & strict workspace isolation (must NOT leak tenant-level CREATE_USER logs where workspace_id IS NULL)
+        governanceService.createUser(ctx, "tenant_secret_u", "租户用户", "Pwd123456!", RoleGuard.DW_DEVELOPER);
+        RequestContext viewerCtx = new RequestContext(1L, "readonly-u", RoleGuard.VIEWER);
+        var logs = governanceService.listAuditLogs(viewerCtx, 1L);
+        assertThat(logs).noneMatch(l -> "CREATE_USER".equals(l.action()));
+        assertThat(logs).allSatisfy(l -> {
+            if (l.beforeJson() != null) assertThat(l.beforeJson()).isEqualTo("[只读访客已脱敏]");
+            if (l.afterJson() != null) assertThat(l.afterJson()).isEqualTo("[只读访客已脱敏]");
+            if (l.reason() != null) assertThat(l.reason()).isEqualTo("[只读访客已脱敏]");
+        });
     }
 }

@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.datamodeling.modeling.mapper.MdlTableRelationMapper">
+
+    <select id="listRelationViews"
+            resultType="com.datamodeling.modeling.mapper.MdlTableRelationMapper$TableRelationJoinRow">
+        SELECT r.id, r.source_table_id, st.table_name AS source_table_name, r.source_col_name,
+               r.target_table_id, tt.table_name AS target_table_name, r.target_col_name, r.relation_type
+        FROM mdl_table_relation r
+        JOIN mdl_table st ON st.id = r.source_table_id
+        JOIN mdl_table tt ON tt.id = r.target_table_id
+        WHERE r.tenant_id = #{tenantId} AND r.workspace_id = #{workspaceId}
+        ORDER BY r.id DESC
+    </select>
+
+    <select id="selectRelationViewById"
+            resultType="com.datamodeling.modeling.mapper.MdlTableRelationMapper$TableRelationJoinRow">
+        SELECT r.id, r.source_table_id, st.table_name AS source_table_name, r.source_col_name,
+               r.target_table_id, tt.table_name AS target_table_name, r.target_col_name, r.relation_type
+        FROM mdl_table_relation r
+        JOIN mdl_table st ON st.id = r.source_table_id
+        JOIN mdl_table tt ON tt.id = r.target_table_id
+        WHERE r.tenant_id = #{tenantId} AND r.id = #{id}
+        LIMIT 1
+    </select>
+
+</mapper>

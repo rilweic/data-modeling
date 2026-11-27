@@ -215,9 +215,11 @@ stateDiagram-v2
 | 查看数据源明文密码 | ❌（全员不可见） | ❌ | ❌ | ❌ | ❌ |
 | 数仓分层与命名模板配置 | ✅ | ❌ | ✅ | 只读 | 只读 |
 | 模型草稿设计、生成/导出 DDL、逆向纳管 `[P2]` | ✅ | ❌ | ✅ | ✅ | 只读 |
-| Dev 环境核验 `[P1]` / 自动执行 `[P2]` | ✅ | ❌ | ✅ | ✅ | ❌ |
-| 模型发布审批 `[P3]` & Prod 环境发布/核验 | ✅ | ❌ | ✅ | ❌（仅发起） | ❌ |
-| 查看落标稽核报告与审计日志 | ✅ | ✅（标准维度） | ✅（本空间） | ✅（本空间） | ✅（脱敏） |
+| 非受控环境（`DIRECT`，如 Dev/Test）核验 `[P1]` / 自动执行 `[P2]` | ✅ | ❌ | ✅ | ✅ | ❌ |
+| 模型发布审批 `[P3]` & 受控环境（`CONTROLLED_*`，如 Prod/UAT）直连执行/核验 | ✅ | ❌ | ✅ | ❌（仅发起导出） | ❌ |
+| 查看落标稽核报告与审计日志 | ✅ | ✅（标准维度） | ✅（本工作空间） | ✅（本工作空间） | ✅（脱敏） |
+
+> **V1 RBAC 实现边界**：V1 默认单工作空间以账号全局角色授权，并由后端对所有数据源、环境映射、模型表与表间关联强制校验 `(tenant_id, workspace_id)` 归属隔离；多工作空间独立成员授权（`iam_member_role`）随多工作空间管理一并演进。
 
 #### 凭据与审计边界
 - **数据源凭据 `[Phase 1]`**：采用 AES-256-GCM 信封加密存储（主密钥由环境变量/外部 KMS 注入），API 永不回显明文；支持凭据轮换与连接探活。
@@ -238,7 +240,7 @@ stateDiagram-v2
 | `iam_member_role` | 两级 RBAC 授权 | `id`, `tenant_id`, `user_id`, `scope_type (TENANT/WORKSPACE)`, `scope_id`, `role_code` |
 | `env_physical_instance` | 规范化物理实例身份 | `id`, `tenant_id`, `engine_type (MYSQL/POSTGRES/DORIS)`, `instance_key` (如归一化 `host:port` 或集群标识), `display_name`, `case_sensitivity_mode`, `UK(tenant_id, engine_type, instance_key)` |
 | `env_datasource` | 数据源连接与加密凭据 | `id`, `tenant_id`, `workspace_id`, `physical_instance_id`, `name`, `host`, `port`, `username`, `encrypted_secret`, `key_version`, `extra_props_json` |
-| `env_environment` | 工作空间逻辑环境槽位 | `id`, `tenant_id`, `workspace_id`, `env_code (DEV/TEST/PROD)`, `sort_order`, `high_risk_policy (CONFIRM/BLOCK_EXPORT_ONLY)`, `UK(workspace_id, env_code)` |
+| `env_environment` | 工作空间逻辑环境槽位与物化管控策略 | `id`, `tenant_id`, `workspace_id`, `env_code (DEV/TEST/UAT/PROD)`, `env_name`, `sort_order`, `control_mode (DIRECT/CONTROLLED_EXPORT_ONLY/CONTROLLED_ALLOW_SAFE_DIRECT)`, `high_risk_policy`, `description`, `UK(workspace_id, env_code)` |
 | `env_db_mapping` | 逻辑库 → 物理库/Schema 映射 | `id`, `tenant_id`, `workspace_id`, `environment_id`, `engine_type`, `logical_db_name`, `datasource_id`, `physical_catalog`, `physical_schema`, `mapping_version` (变更递增), `UK(environment_id, engine_type, logical_db_name)` |
 
 ### 3.2 数据标准模块（`std_` — 租户级，草稿与快照分离）
@@ -275,7 +277,8 @@ stateDiagram-v2
 | :--- | :--- | :--- |
 | `pub_target_lock` | 目标级发布串行租约与隔离锁 | `id`, `tenant_id`, `physical_instance_id`, `canonical_target_key`, `publish_plan_id`, `lock_owner_id`, `lock_state (ACTIVE/QUARANTINED)`, `locked_at`, `lease_expire_at`, `quarantine_reason`, `UK(tenant_id, physical_instance_id, canonical_target_key)` |
 | `pub_live_snapshot` | 线上物理表采集快照 | `id`, `tenant_id`, `physical_instance_id`, `datasource_id`, `canonical_target_key`, `introspect_state (EXISTS/TARGET_NOT_EXISTS/INTROSPECTION_UNKNOWN)`, `schema_hash`, `canonical_schema_json`, `error_msg`, `captured_at` |
-| `pub_publish_plan` | 正向发布单（终态不可变） | `id`, `tenant_id`, `workspace_id`, `parent_plan_id`, `plan_type (NORMAL/ROLLBACK/METADATA_SYNC)`, `model_table_id`, `model_version_no`, `environment_id`, `env_mapping_version`, `base_deployment_revision`, `physical_instance_id`, `datasource_id`, `canonical_target_key`, `baseline_snapshot_id`, `baseline_schema_hash`, `max_data_risk`, `max_runtime_impact`, `exec_mode (EXPORT_MANUAL/AUTO)`, `status`, `approval_id` |
+| `pub_batch` | 模型物化批次（发布包） | `id`, `tenant_id`, `workspace_id`, `batch_no (UK)`, `environment_id`, `exec_mode (DIRECT_EXEC/EXPORT_MANUAL)`, `remark`, `created_by`, `created_at` |
+| `pub_publish_plan` | 正向发布/物化单（终态不可变） | `id`, `tenant_id`, `workspace_id`, `batch_id`, `parent_plan_id`, `plan_type (NORMAL/ROLLBACK/METADATA_SYNC)`, `model_table_id`, `model_version_no`, `environment_id`, `env_mapping_version`, `base_deployment_revision`, `physical_instance_id`, `datasource_id`, `canonical_target_key`, `baseline_snapshot_id`, `baseline_schema_hash`, `max_data_risk`, `max_runtime_impact`, `exec_mode (EXPORT_MANUAL/DIRECT_EXEC)`, `status`, `approval_id` |
 | `pub_publish_statement` | 发布单语句级追踪 | `id`, `tenant_id`, `publish_plan_id`, `seq_no`, `ddl_sql`, `data_risk`, `runtime_impact`, `status (PENDING/RUNNING/SUCCEEDED/FAILED/UNKNOWN/SKIPPED)`, `error_msg`, `executed_at`, `duration_ms` |
 | `pub_env_deployment` | 各环境已发布指针（带并发版本号） | `id`, `tenant_id`, `model_table_id`, `environment_id`, `deployed_version_no`, `deployment_revision` (乐观锁递增), `last_publish_plan_id`, `deployed_at`, `UK(model_table_id, environment_id)` |
 | `aud_compliance_report` | 落标稽核与漂移报告 | `id`, `tenant_id`, `workspace_id`, `model_table_id`, `environment_id`, `compliance_score`, `naming_ok`, `version_drift_count`, `schema_drift_status (NONE/DRIFTED/TARGET_DROPPED/UNKNOWN)`, `detail_json`, `audited_at` |
@@ -306,7 +309,7 @@ stateDiagram-v2
 - **验收标准**：
   - 补齐其余 V1 引擎插件（完整支持 **MySQL + PostgreSQL + Apache Doris**）；
   - 上线**逆向纳管**（含 `mdl_table_target_lock` 单主校验与数据元推荐）与 AntV X6 关系画布；
-  - 开放 **Dev 环境受控自动执行**（启用 `pub_target_lock` 串行锁、执行前/后双采集、语句级断点状态与 `EXECUTION_UNKNOWN` 恢复流）。
+  - 开放 **按环境 `control_mode` 驱动的物化执行策略**：支持自定义逻辑环境（`DEV / TEST / UAT / PROD` 等）并配置是否启用「受控环境」（`DIRECT` 非受控直连 / `CONTROLLED_EXPORT_ONLY` 严格仅导出核验 / `CONTROLLED_ALLOW_SAFE_DIRECT` 受控允许安全变更直连）；物化前提供纯只读差异预览（不落单），确认后按 `pub_batch` 批次统一落单、执行或导出并支持整批核验；启用 `pub_target_lock` 串行锁、执行前/后双采集、语句级断点状态与 `QUARANTINED` 隔离恢复流（同步执行在语句边界续租，发送 DDL 时持有租约行锁；恢复任务跳过正在使用的行，将遗留过期锁转入人工核查）。
 
 ### Phase 3（企业级治理闭环与协作）
 - **验收标准**：

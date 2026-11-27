@@ -327,7 +327,7 @@ onMounted(load)
       </div>
 
       <el-descriptions :column="3" border size="small" class="meta-desc">
-        <el-descriptions-item label="物理表名"><code>{{ currentMeta.tableName }}</code></el-descriptions-item>
+        <el-descriptions-item label="模型表名"><code>{{ currentMeta.tableName }}</code></el-descriptions-item>
         <el-descriptions-item label="逻辑库名"><code>{{ currentMeta.logicalDbName }}</code></el-descriptions-item>
         <el-descriptions-item label="所属主题域">{{ domainPath }}</el-descriptions-item>
         <el-descriptions-item label="物理表注释">{{ currentMeta.dbComment || '-' }}</el-descriptions-item>

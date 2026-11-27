@@ -1,129 +1,153 @@
 package com.datamodeling.standards.service;
 
+import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import com.datamodeling.common.AuditAndOutboxWriter;
 import com.datamodeling.common.GlobalExceptionHandler.DomainException;
 import com.datamodeling.common.RequestContext;
+import com.datamodeling.common.RoleGuard;
+import com.datamodeling.iam.service.EnvironmentService;
+import com.datamodeling.iam.service.GovernanceAndUserService;
 import com.datamodeling.standards.domain.StandardModels.CodeSetDraftView;
 import com.datamodeling.standards.domain.StandardModels.CodeSetItemInput;
 import com.datamodeling.standards.domain.StandardModels.CodeSetSummary;
 import com.datamodeling.standards.domain.StandardModels.CodeSetVersionSnapshot;
+import com.datamodeling.standards.mapper.StdCodeSetDraftMapper;
+import com.datamodeling.standards.mapper.StdCodeSetDraftMapper.CodeSetDraftJoinRow;
+import com.datamodeling.standards.mapper.StdCodeSetItemMapper;
+import com.datamodeling.standards.mapper.StdCodeSetMapper;
+import com.datamodeling.standards.mapper.StdCodeSetVersionMapper;
+import com.datamodeling.standards.model.entity.StdCodeSetDraftEntity;
+import com.datamodeling.standards.model.entity.StdCodeSetEntity;
+import com.datamodeling.standards.model.entity.StdCodeSetItemEntity;
+import com.datamodeling.standards.model.entity.StdCodeSetVersionEntity;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.springframework.http.HttpStatus;
-import org.springframework.jdbc.core.JdbcTemplate;
-import org.springframework.jdbc.support.GeneratedKeyHolder;
-import org.springframework.jdbc.support.KeyHolder;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
-import java.sql.PreparedStatement;
-import java.sql.Statement;
-import java.sql.Timestamp;
 import java.util.List;
 import java.util.Optional;
 
 @Service
 public class CodeSetService {
 
-    private final JdbcTemplate jdbcTemplate;
+    private final StdCodeSetMapper codeSetMapper;
+    private final StdCodeSetDraftMapper codeSetDraftMapper;
+    private final StdCodeSetVersionMapper codeSetVersionMapper;
+    private final StdCodeSetItemMapper codeSetItemMapper;
+    private final EnvironmentService environmentService;
+    private final GovernanceAndUserService governanceService;
     private final ObjectMapper objectMapper;
     private final AuditAndOutboxWriter auditWriter;
 
-    public CodeSetService(JdbcTemplate jdbcTemplate, ObjectMapper objectMapper, AuditAndOutboxWriter auditWriter) {
-        this.jdbcTemplate = jdbcTemplate;
+    public CodeSetService(
+            StdCodeSetMapper codeSetMapper,
+            StdCodeSetDraftMapper codeSetDraftMapper,
+            StdCodeSetVersionMapper codeSetVersionMapper,
+            StdCodeSetItemMapper codeSetItemMapper,
+            EnvironmentService environmentService,
+            GovernanceAndUserService governanceService,
+            ObjectMapper objectMapper,
+            AuditAndOutboxWriter auditWriter
+    ) {
+        this.codeSetMapper = codeSetMapper;
+        this.codeSetDraftMapper = codeSetDraftMapper;
+        this.codeSetVersionMapper = codeSetVersionMapper;
+        this.codeSetItemMapper = codeSetItemMapper;
+        this.environmentService = environmentService;
+        this.governanceService = governanceService;
         this.objectMapper = objectMapper;
         this.auditWriter = auditWriter;
     }
 
     public List<CodeSetSummary> listCodeSets(long tenantId) {
-        return jdbcTemplate.query("""
-                SELECT c.id, c.tenant_id, c.code, c.name, c.latest_version, c.status, c.deprecated_at,
-                       d.lock_version AS draft_lock_version
-                FROM std_code_set c
-                LEFT JOIN std_code_set_draft d ON d.code_set_id = c.id
-                WHERE c.tenant_id = ?
-                ORDER BY c.id DESC
-                """, (rs, rowNum) -> {
-            Timestamp depTs = rs.getTimestamp("deprecated_at");
-            Integer draftLock = rs.getObject("draft_lock_version", Integer.class);
-            return new CodeSetSummary(
-                    rs.getLong("id"),
-                    rs.getLong("tenant_id"),
-                    rs.getString("code"),
-                    rs.getString("name"),
-                    rs.getInt("latest_version"),
-                    rs.getString("status"),
-                    depTs == null ? null : depTs.toLocalDateTime(),
-                    draftLock != null,
-                    draftLock
-            );
-        }, tenantId);
+        return codeSetMapper.listCodeSetSummaries(tenantId).stream()
+                .map(r -> new CodeSetSummary(
+                        r.getId(),
+                        r.getTenantId(),
+                        r.getCode(),
+                        r.getName(),
+                        r.getLatestVersion() == null ? 0 : r.getLatestVersion(),
+                        r.getStatus(),
+                        r.getDeprecatedAt(),
+                        r.getDraftLockVersion() != null,
+                        r.getDraftLockVersion()
+                ))
+                .toList();
     }
 
     public Optional<Long> findIdByCode(long tenantId, String code) {
-        List<Long> ids = jdbcTemplate.query(
-                "SELECT id FROM std_code_set WHERE tenant_id = ? AND code = ?",
-                (rs, rowNum) -> rs.getLong("id"),
-                tenantId, code.trim());
-        return ids.isEmpty() ? Optional.empty() : Optional.of(ids.get(0));
+        StdCodeSetEntity entity = codeSetMapper.selectOne(Wrappers.<StdCodeSetEntity>lambdaQuery()
+                .select(StdCodeSetEntity::getId)
+                .eq(StdCodeSetEntity::getTenantId, tenantId)
+                .eq(StdCodeSetEntity::getCode, code.trim())
+                .last("LIMIT 1"));
+        return entity == null ? Optional.empty() : Optional.of(entity.getId());
+    }
+
+    public boolean existsVersion(long tenantId, long codeSetId, int versionNo) {
+        Long cnt = codeSetVersionMapper.selectCount(Wrappers.<StdCodeSetVersionEntity>lambdaQuery()
+                .eq(StdCodeSetVersionEntity::getTenantId, tenantId)
+                .eq(StdCodeSetVersionEntity::getCodeSetId, codeSetId)
+                .eq(StdCodeSetVersionEntity::getVersionNo, versionNo));
+        return cnt != null && cnt > 0L;
     }
 
     @Transactional
     public CodeSetDraftView createCodeSet(RequestContext ctx, String code, String name, List<CodeSetItemInput> items, String changeSummary) {
-        KeyHolder kh = new GeneratedKeyHolder();
-        jdbcTemplate.update(conn -> {
-            PreparedStatement ps = conn.prepareStatement("""
-                    INSERT INTO std_code_set (tenant_id, code, name, latest_version, status, created_by, updated_by)
-                    VALUES (?, ?, ?, 0, 'ACTIVE', ?, ?)
-                    """, Statement.RETURN_GENERATED_KEYS);
-            ps.setLong(1, ctx.tenantId());
-            ps.setString(2, code.trim());
-            ps.setString(3, name.trim());
-            ps.setString(4, ctx.actorId());
-            ps.setString(5, ctx.actorId());
-            return ps;
-        }, kh);
+        StdCodeSetEntity cs = new StdCodeSetEntity();
+        cs.setTenantId(ctx.tenantId());
+        cs.setCode(code.trim());
+        cs.setName(name.trim());
+        cs.setLatestVersion(0);
+        cs.setStatus("ACTIVE");
+        cs.setCreatedBy(ctx.actorId());
+        cs.setUpdatedBy(ctx.actorId());
+        codeSetMapper.insert(cs);
 
-        long codeSetId = kh.getKey().longValue();
+        long codeSetId = cs.getId();
         List<CodeSetItemInput> safeItems = items == null ? List.of() : items;
-        jdbcTemplate.update("""
-                INSERT INTO std_code_set_draft
-                  (tenant_id, code_set_id, name, change_summary, items_json, lock_version, created_by, updated_by)
-                VALUES (?, ?, ?, ?, ?, 1, ?, ?)
-                """, ctx.tenantId(), codeSetId, name.trim(), changeSummary, writeItemsJson(safeItems), ctx.actorId(), ctx.actorId());
+        StdCodeSetDraftEntity draft = new StdCodeSetDraftEntity();
+        draft.setTenantId(ctx.tenantId());
+        draft.setCodeSetId(codeSetId);
+        draft.setName(name.trim());
+        draft.setChangeSummary(changeSummary);
+        draft.setItemsJson(writeItemsJson(safeItems));
+        draft.setLockVersion(1);
+        draft.setCreatedBy(ctx.actorId());
+        draft.setUpdatedBy(ctx.actorId());
+        codeSetDraftMapper.insert(draft);
 
         return getDraft(ctx.tenantId(), codeSetId);
     }
 
     public CodeSetDraftView getDraft(long tenantId, long codeSetId) {
-        List<CodeSetDraftView> list = jdbcTemplate.query("""
-                SELECT c.id, c.code, d.name, d.change_summary, d.items_json, d.lock_version
-                FROM std_code_set c
-                JOIN std_code_set_draft d ON d.code_set_id = c.id
-                WHERE c.tenant_id = ? AND c.id = ?
-                """, (rs, rowNum) -> new CodeSetDraftView(
-                rs.getLong("id"),
-                rs.getString("code"),
-                rs.getString("name"),
-                rs.getString("change_summary"),
-                readItemsJson(rs.getString("items_json")),
-                rs.getInt("lock_version")
-        ), tenantId, codeSetId);
-        if (list.isEmpty()) {
+        CodeSetDraftJoinRow r = codeSetDraftMapper.selectDraftWithCode(tenantId, codeSetId);
+        if (r == null) {
             throw new DomainException(HttpStatus.NOT_FOUND, "CodeSet draft not found for id: " + codeSetId);
         }
-        return list.get(0);
+        return new CodeSetDraftView(
+                r.getId(), r.getCode(), r.getName(), r.getChangeSummary(),
+                readItemsJson(r.getItemsJson()), r.getLockVersion() == null ? 1 : r.getLockVersion()
+        );
     }
 
     @Transactional
     public CodeSetDraftView saveDraft(RequestContext ctx, long codeSetId, String name, List<CodeSetItemInput> items,
                                       String changeSummary, int expectedLockVersion) {
+        // Coordinate on parent header row lock (same lock order as createApproval and publish)
+        StdCodeSetEntity header = codeSetMapper.selectHeaderForUpdate(ctx.tenantId(), codeSetId);
+        if (header == null) {
+            throw new DomainException(HttpStatus.CONFLICT, "CodeSet draft was modified concurrently or does not exist");
+        }
+        if ("DEPRECATED".equalsIgnoreCase(header.getStatus())) {
+            throw new DomainException(HttpStatus.CONFLICT, "码表 #" + codeSetId + " 已废弃，禁止修改草稿");
+        }
         List<CodeSetItemInput> safeItems = items == null ? List.of() : items;
-        int updated = jdbcTemplate.update("""
-                UPDATE std_code_set_draft
-                SET name = ?, change_summary = ?, items_json = ?, lock_version = lock_version + 1, updated_by = ?
-                WHERE tenant_id = ? AND code_set_id = ? AND lock_version = ?
-                """, name.trim(), changeSummary, writeItemsJson(safeItems), ctx.actorId(), ctx.tenantId(), codeSetId, expectedLockVersion);
+        int updated = codeSetDraftMapper.updateDraftOptimistic(
+                ctx.tenantId(), codeSetId, name.trim(), changeSummary,
+                writeItemsJson(safeItems), ctx.actorId(), expectedLockVersion);
         if (updated == 0) {
             throw new DomainException(HttpStatus.CONFLICT, "CodeSet draft was modified concurrently or does not exist");
         }
@@ -132,42 +156,57 @@ public class CodeSetService {
 
     @Transactional
     public CodeSetVersionSnapshot publish(RequestContext ctx, long codeSetId) {
-        // Lock parent row FIRST before reading draft to prevent TOCTOU race
-        Integer latestVer = jdbcTemplate.queryForObject(
-                "SELECT latest_version FROM std_code_set WHERE tenant_id = ? AND id = ? FOR UPDATE",
-                Integer.class, ctx.tenantId(), codeSetId);
-        CodeSetDraftView draft = getDraft(ctx.tenantId(), codeSetId);
-        int nextVer = (latestVer == null ? 0 : latestVer) + 1;
+        // Lock parent row FIRST before reading draft & approval to prevent TOCTOU race with saveDraft/createApproval
+        StdCodeSetEntity header = codeSetMapper.selectHeaderForUpdate(ctx.tenantId(), codeSetId);
+        if (header == null) {
+            throw new DomainException(HttpStatus.NOT_FOUND, "CodeSet not found: " + codeSetId);
+        }
+        if ("DEPRECATED".equalsIgnoreCase(header.getStatus())) {
+            throw new DomainException(HttpStatus.CONFLICT, "码表 #" + codeSetId + " 已废弃，禁止继续发布新版本");
+        }
+        CodeSetDraftJoinRow draftRow = codeSetDraftMapper.selectDraftWithCode(ctx.tenantId(), codeSetId);
+        if (draftRow == null) {
+            throw new DomainException(HttpStatus.NOT_FOUND, "CodeSet draft not found for id: " + codeSetId);
+        }
+        String frozenDraftKey = StandardApprovalBinder.freezeCodeSetDraftKey(codeSetId, draftRow);
+        boolean policyRequired = environmentService.getApprovalConfig(ctx.tenantId(), RoleGuard.DEFAULT_WORKSPACE_ID)
+                .requireStandardApproval();
+        governanceService.verifyAndConsumeStandardApproval(
+                ctx.tenantId(), "CODE_SET", codeSetId, frozenDraftKey, policyRequired);
 
-        KeyHolder verKh = new GeneratedKeyHolder();
-        jdbcTemplate.update(conn -> {
-            PreparedStatement ps = conn.prepareStatement("""
-                    INSERT INTO std_code_set_version
-                      (tenant_id, code_set_id, version_no, code, name, change_summary, published_by)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
-                    """, Statement.RETURN_GENERATED_KEYS);
-            ps.setLong(1, ctx.tenantId());
-            ps.setLong(2, codeSetId);
-            ps.setInt(3, nextVer);
-            ps.setString(4, draft.code());
-            ps.setString(5, draft.name());
-            ps.setString(6, draft.changeSummary());
-            ps.setString(7, ctx.actorId());
-            return ps;
-        }, verKh);
+        CodeSetDraftView draft = new CodeSetDraftView(
+                draftRow.getId(), draftRow.getCode(), draftRow.getName(), draftRow.getChangeSummary(),
+                readItemsJson(draftRow.getItemsJson()), draftRow.getLockVersion() == null ? 1 : draftRow.getLockVersion()
+        );
+        int nextVer = (header.getLatestVersion() == null ? 0 : header.getLatestVersion()) + 1;
 
-        long versionId = verKh.getKey().longValue();
+        StdCodeSetVersionEntity ver = new StdCodeSetVersionEntity();
+        ver.setTenantId(ctx.tenantId());
+        ver.setCodeSetId(codeSetId);
+        ver.setVersionNo(nextVer);
+        ver.setCode(draft.code());
+        ver.setName(draft.name());
+        ver.setChangeSummary(draft.changeSummary());
+        ver.setPublishedBy(ctx.actorId());
+        codeSetVersionMapper.insert(ver);
+
+        long versionId = ver.getId();
         for (CodeSetItemInput item : draft.items()) {
-            jdbcTemplate.update("""
-                    INSERT INTO std_code_set_item (tenant_id, code_set_version_id, item_code, item_label, sort_order)
-                    VALUES (?, ?, ?, ?, ?)
-                    """, ctx.tenantId(), versionId, item.itemCode().trim(), item.itemLabel().trim(), item.sortOrder());
+            StdCodeSetItemEntity itemEntity = new StdCodeSetItemEntity();
+            itemEntity.setTenantId(ctx.tenantId());
+            itemEntity.setCodeSetVersionId(versionId);
+            itemEntity.setItemCode(item.itemCode().trim());
+            itemEntity.setItemLabel(item.itemLabel().trim());
+            itemEntity.setSortOrder(item.sortOrder());
+            codeSetItemMapper.insert(itemEntity);
         }
 
-        jdbcTemplate.update("""
-                UPDATE std_code_set SET name = ?, latest_version = ?, updated_by = ?
-                WHERE tenant_id = ? AND id = ?
-                """, draft.name(), nextVer, ctx.actorId(), ctx.tenantId(), codeSetId);
+        codeSetMapper.update(null, Wrappers.<StdCodeSetEntity>lambdaUpdate()
+                .set(StdCodeSetEntity::getName, draft.name())
+                .set(StdCodeSetEntity::getLatestVersion, nextVer)
+                .set(StdCodeSetEntity::getUpdatedBy, ctx.actorId())
+                .eq(StdCodeSetEntity::getTenantId, ctx.tenantId())
+                .eq(StdCodeSetEntity::getId, codeSetId));
 
         CodeSetVersionSnapshot snapshot = getVersion(ctx.tenantId(), codeSetId, nextVer);
         auditWriter.recordAudit(ctx.tenantId(), null, ctx.actorId(), "PUBLISH_CODE_SET", "CODE_SET",
@@ -177,36 +216,24 @@ public class CodeSetService {
     }
 
     public List<CodeSetVersionSnapshot> listVersions(long tenantId, long codeSetId) {
-        return jdbcTemplate.query("""
-                SELECT id, code_set_id, version_no, code, name, change_summary, published_by, published_at
-                FROM std_code_set_version
-                WHERE tenant_id = ? AND code_set_id = ?
-                ORDER BY version_no DESC
-                """, (rs, rowNum) -> {
-            long versionId = rs.getLong("id");
-            List<CodeSetItemInput> items = jdbcTemplate.query("""
-                    SELECT item_code, item_label, sort_order
-                    FROM std_code_set_item
-                    WHERE tenant_id = ? AND code_set_version_id = ?
-                    ORDER BY sort_order ASC, id ASC
-                    """, (irs, iRow) -> new CodeSetItemInput(
-                    irs.getString("item_code"),
-                    irs.getString("item_label"),
-                    irs.getInt("sort_order")
-            ), tenantId, versionId);
-            Timestamp pubTs = rs.getTimestamp("published_at");
+        List<StdCodeSetVersionEntity> versions = codeSetVersionMapper.selectList(Wrappers.<StdCodeSetVersionEntity>lambdaQuery()
+                .eq(StdCodeSetVersionEntity::getTenantId, tenantId)
+                .eq(StdCodeSetVersionEntity::getCodeSetId, codeSetId)
+                .orderByDesc(StdCodeSetVersionEntity::getVersionNo));
+        return versions.stream().map(v -> {
+            List<CodeSetItemInput> items = codeSetItemMapper.selectList(Wrappers.<StdCodeSetItemEntity>lambdaQuery()
+                    .eq(StdCodeSetItemEntity::getTenantId, tenantId)
+                    .eq(StdCodeSetItemEntity::getCodeSetVersionId, v.getId())
+                    .orderByAsc(StdCodeSetItemEntity::getSortOrder)
+                    .orderByAsc(StdCodeSetItemEntity::getId))
+                    .stream()
+                    .map(i -> new CodeSetItemInput(i.getItemCode(), i.getItemLabel(), i.getSortOrder() == null ? 0 : i.getSortOrder()))
+                    .toList();
             return new CodeSetVersionSnapshot(
-                    versionId,
-                    rs.getLong("code_set_id"),
-                    rs.getInt("version_no"),
-                    rs.getString("code"),
-                    rs.getString("name"),
-                    rs.getString("change_summary"),
-                    rs.getString("published_by"),
-                    pubTs == null ? null : pubTs.toLocalDateTime(),
-                    items
+                    v.getId(), v.getCodeSetId(), v.getVersionNo(), v.getCode(), v.getName(),
+                    v.getChangeSummary(), v.getPublishedBy(), v.getPublishedAt(), items
             );
-        }, tenantId, codeSetId);
+        }).toList();
     }
 
     public CodeSetVersionSnapshot getVersion(long tenantId, long codeSetId, int versionNo) {
@@ -218,10 +245,7 @@ public class CodeSetService {
 
     @Transactional
     public void deprecate(RequestContext ctx, long codeSetId, String reason) {
-        int updated = jdbcTemplate.update("""
-                UPDATE std_code_set SET status = 'DEPRECATED', deprecated_at = CURRENT_TIMESTAMP(3), updated_by = ?
-                WHERE tenant_id = ? AND id = ?
-                """, ctx.actorId(), ctx.tenantId(), codeSetId);
+        int updated = codeSetMapper.deprecateCodeSet(ctx.tenantId(), codeSetId, ctx.actorId());
         if (updated == 0) {
             throw new DomainException(HttpStatus.NOT_FOUND, "CodeSet not found: " + codeSetId);
         }

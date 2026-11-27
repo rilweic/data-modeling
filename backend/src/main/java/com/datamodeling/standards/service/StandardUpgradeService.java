@@ -4,13 +4,17 @@ import com.datamodeling.common.AuditAndOutboxWriter;
 import com.datamodeling.common.GlobalExceptionHandler.DomainException;
 import com.datamodeling.common.RequestContext;
 import com.datamodeling.modeling.service.ModelingService;
+import com.datamodeling.modeling.service.ModelingService.DataElementColumnUsage;
+import com.datamodeling.standards.domain.StandardModels.CodeSetItemInput;
+import com.datamodeling.standards.domain.StandardModels.CodeSetVersionSnapshot;
 import com.datamodeling.standards.domain.StandardModels.DataElementVersionSnapshot;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpStatus;
-import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.util.*;
+import java.util.stream.Collectors;
 
 /**
  * Phase 3 Data Element impact analysis, risk-tiered batch upgrade wizard,
@@ -41,21 +45,34 @@ public class StandardUpgradeService {
             List<String> skippedBreakingTables
     ) {}
 
-    private final JdbcTemplate jdbcTemplate;
     private final DataElementService dataElementService;
+    private final CodeSetService codeSetService;
+    private final WordRootAndClassificationService wordRootService;
     private final ModelingService modelingService;
     private final AuditAndOutboxWriter auditWriter;
 
+    @Autowired
     public StandardUpgradeService(
-            JdbcTemplate jdbcTemplate,
             DataElementService dataElementService,
+            CodeSetService codeSetService,
+            WordRootAndClassificationService wordRootService,
             ModelingService modelingService,
             AuditAndOutboxWriter auditWriter
     ) {
-        this.jdbcTemplate = jdbcTemplate;
         this.dataElementService = dataElementService;
+        this.codeSetService = codeSetService;
+        this.wordRootService = wordRootService;
         this.modelingService = modelingService;
         this.auditWriter = auditWriter;
+    }
+
+    public StandardUpgradeService(
+            DataElementService dataElementService,
+            WordRootAndClassificationService wordRootService,
+            ModelingService modelingService,
+            AuditAndOutboxWriter auditWriter
+    ) {
+        this(dataElementService, null, wordRootService, modelingService, auditWriter);
     }
 
     public List<ImpactedModelColumn> analyzeImpact(long tenantId, long dataElementId) {
@@ -69,35 +86,29 @@ public class StandardUpgradeService {
 
         int currentDeSecLevel = lookupSecurityLevel(tenantId, latest.classificationId());
 
-        return jdbcTemplate.query("""
-                SELECT c.model_table_id, t.table_name, c.col_name, c.data_element_version, c.local_classification_id
-                FROM mdl_column_draft c
-                JOIN mdl_table t ON t.id = c.model_table_id
-                WHERE c.tenant_id = ? AND c.data_element_id = ?
-                ORDER BY t.table_name ASC, c.col_name ASC
-                """, (rs, r) -> {
-            int pinnedVer = rs.getInt("data_element_version");
-            Long localClassId = rs.getObject("local_classification_id", Long.class);
-            int localLevel = lookupSecurityLevel(tenantId, localClassId);
+        List<DataElementColumnUsage> usages = modelingService.listDraftColumnsByDataElement(tenantId, dataElementId);
+        return usages.stream().map(u -> {
+            int pinnedVer = u.pinnedVersion();
+            int localLevel = lookupSecurityLevel(tenantId, u.localClassificationId());
             int effectiveLevel = Math.max(currentDeSecLevel, localLevel);
 
             DataElementVersionSnapshot pinned = byVer.get(pinnedVer);
-            UpgradeTier tier = classifyUpgradeTier(pinned, latest);
+            UpgradeTier tier = classifyUpgradeTier(tenantId, pinned, latest);
             String summary = (pinnedVer == latest.versionNo())
                     ? "已是最新版本 v" + latest.versionNo()
                     : describeDiff(pinned, latest);
 
             return new ImpactedModelColumn(
-                    rs.getLong("model_table_id"),
-                    rs.getString("table_name"),
-                    rs.getString("col_name"),
+                    u.modelTableId(),
+                    u.tableName(),
+                    u.colName(),
                     pinnedVer,
                     latest.versionNo(),
                     tier,
                     effectiveLevel,
                     summary
             );
-        }, tenantId, dataElementId);
+        }).toList();
     }
 
     @Transactional
@@ -115,6 +126,7 @@ public class StandardUpgradeService {
         Set<Long> targetSet = new HashSet<>(modelTableIds);
         int upgraded = 0;
         List<String> skippedBreaking = new ArrayList<>();
+        Map<Long, Set<String>> safeColsByTable = new LinkedHashMap<>();
 
         for (ImpactedModelColumn imp : impacts) {
             if (!targetSet.contains(imp.modelTableId()) || imp.pinnedVersion() >= latest.versionNo()) {
@@ -124,9 +136,14 @@ public class StandardUpgradeService {
                 skippedBreaking.add(imp.tableName() + "." + imp.colName() + " (" + imp.diffSummary() + ")");
                 continue;
             }
-            // Delegate to ModelingService so validation, optimistic lock, and non-shrinking rules are enforced!
+            safeColsByTable.computeIfAbsent(imp.modelTableId(), k -> new LinkedHashSet<>()).add(imp.colName());
+        }
+
+        for (Map.Entry<Long, Set<String>> entry : safeColsByTable.entrySet()) {
+            // Delegate to ModelingService with ONLY the verified non-breaking columns for this table!
             if (modelingService.applyStandardUpgradeToDraft(
-                    ctx, imp.modelTableId(), dataElementId, latest.versionNo(), latest.lengthVal(), latest.scaleVal())) {
+                    ctx, entry.getKey(), dataElementId, entry.getValue(),
+                    latest.versionNo(), latest.lengthVal(), latest.scaleVal())) {
                 upgraded++;
             }
         }
@@ -138,9 +155,27 @@ public class StandardUpgradeService {
     }
 
     public UpgradeTier classifyUpgradeTier(DataElementVersionSnapshot from, DataElementVersionSnapshot to) {
+        return classifyUpgradeTier(0L, from, to);
+    }
+
+    public UpgradeTier classifyUpgradeTier(long tenantId, DataElementVersionSnapshot from, DataElementVersionSnapshot to) {
         if (from == null || from.versionNo() == to.versionNo()) {
             return UpgradeTier.METADATA_LOSSLESS;
         }
+
+        boolean widenedByCodeSet = false;
+        if (!Objects.equals(from.codeSetId(), to.codeSetId())
+                || !Objects.equals(from.codeSetVersion(), to.codeSetVersion())) {
+            UpgradeTier csTier = classifyCodeSetTransition(tenantId, from.codeSetId(), from.codeSetVersion(),
+                    to.codeSetId(), to.codeSetVersion());
+            if (csTier == UpgradeTier.BREAKING_MANUAL_ONLY) {
+                return UpgradeTier.BREAKING_MANUAL_ONLY;
+            }
+            if (csTier == UpgradeTier.COMPATIBLE_WIDEN) {
+                widenedByCodeSet = true;
+            }
+        }
+
         if (!Objects.equals(from.logicalType(), to.logicalType())) {
             return UpgradeTier.BREAKING_MANUAL_ONLY;
         }
@@ -153,7 +188,7 @@ public class StandardUpgradeService {
             if (tp < fp || ts < fs || (tp - ts) < (fp - fs)) {
                 return UpgradeTier.BREAKING_MANUAL_ONLY;
             }
-            if (tp > fp || ts > fs) {
+            if (tp > fp || ts > fs || widenedByCodeSet) {
                 return UpgradeTier.COMPATIBLE_WIDEN;
             }
             return UpgradeTier.METADATA_LOSSLESS;
@@ -164,10 +199,40 @@ public class StandardUpgradeService {
         if (from.scaleVal() != null && to.scaleVal() != null && to.scaleVal() < from.scaleVal()) {
             return UpgradeTier.BREAKING_MANUAL_ONLY;
         }
-        if (!Objects.equals(from.lengthVal(), to.lengthVal()) || !Objects.equals(from.scaleVal(), to.scaleVal())) {
+        if (!Objects.equals(from.lengthVal(), to.lengthVal()) || !Objects.equals(from.scaleVal(), to.scaleVal()) || widenedByCodeSet) {
             return UpgradeTier.COMPATIBLE_WIDEN;
         }
         return UpgradeTier.METADATA_LOSSLESS;
+    }
+
+    private UpgradeTier classifyCodeSetTransition(
+            long tenantId, Long fromId, Integer fromVer, Long toId, Integer toVer
+    ) {
+        // Removing a code set restriction relaxes allowed values
+        if (fromId != null && toId == null) {
+            return UpgradeTier.COMPATIBLE_WIDEN;
+        }
+        // Adding a new code set restriction or switching to a different code set can invalidate existing rows
+        if (fromId == null || !Objects.equals(fromId, toId)) {
+            return UpgradeTier.BREAKING_MANUAL_ONLY;
+        }
+        if (codeSetService == null || tenantId <= 0 || fromVer == null || toVer == null) {
+            return UpgradeTier.BREAKING_MANUAL_ONLY;
+        }
+        try {
+            CodeSetVersionSnapshot oldCs = codeSetService.getVersion(tenantId, fromId, fromVer);
+            CodeSetVersionSnapshot newCs = codeSetService.getVersion(tenantId, toId, toVer);
+            Set<String> oldCodes = oldCs.items().stream().map(CodeSetItemInput::itemCode).collect(Collectors.toSet());
+            Set<String> newCodes = newCs.items().stream().map(CodeSetItemInput::itemCode).collect(Collectors.toSet());
+            if (!newCodes.containsAll(oldCodes)) {
+                return UpgradeTier.BREAKING_MANUAL_ONLY;
+            }
+            return newCodes.size() > oldCodes.size()
+                    ? UpgradeTier.COMPATIBLE_WIDEN
+                    : UpgradeTier.METADATA_LOSSLESS;
+        } catch (Exception ex) {
+            return UpgradeTier.BREAKING_MANUAL_ONLY;
+        }
     }
 
     private String describeDiff(DataElementVersionSnapshot from, DataElementVersionSnapshot to) {
@@ -189,10 +254,7 @@ public class StandardUpgradeService {
     }
 
     private int lookupSecurityLevel(long tenantId, Long classificationId) {
-        if (classificationId == null) return 0;
-        List<Integer> list = jdbcTemplate.queryForList(
-                "SELECT security_level FROM std_classification WHERE tenant_id = ? AND id = ?",
-                Integer.class, tenantId, classificationId);
-        return list.isEmpty() ? 0 : list.get(0);
+        if (classificationId == null || wordRootService == null) return 0;
+        return wordRootService.findSecurityLevel(tenantId, classificationId);
     }
 }

@@ -95,7 +95,10 @@ public class Mysql8Dialect implements EngineDialect {
         DefaultKind defaultKind = DefaultKind.NONE;
         String normalizedDefault = null;
         if (rawDefault != null) {
-            if (defaultGenerated || rawDefault.toUpperCase(Locale.ROOT).startsWith("CURRENT_TIMESTAMP")) {
+            boolean isTemporalType = canonicalType.startsWith("datetime") || canonicalType.startsWith("timestamp");
+            boolean isCurrentTsExpr = isTemporalType && rawDefault.trim().toUpperCase(Locale.ROOT)
+                    .matches("^CURRENT_TIMESTAMP(?:\\(\\d+\\))?$");
+            if (defaultGenerated || isCurrentTsExpr) {
                 defaultKind = DefaultKind.EXPRESSION;
                 normalizedDefault = normalizeTemporalExpression(rawDefault);
             } else {
@@ -136,6 +139,19 @@ public class Mysql8Dialect implements EngineDialect {
             String createSql = generateCreateTableSql(physicalDatabase, target);
             statements.add(new DdlStatement(seq, createSql, DataRisk.NONE, RuntimeImpact.LOW, "Create new MySQL InnoDB table"));
             return buildPlan(statements, warnings);
+        }
+
+        // V1 does not auto-convert table engine/charset/collation, yet they participate in schema_hash.
+        // Fail explicitly rather than emitting an empty diff that would perpetually fail verification.
+        if (!safeStr(liveOrNull.engine()).equalsIgnoreCase(safeStr(target.engine()))
+                || !safeStr(liveOrNull.tableCharset()).equalsIgnoreCase(safeStr(target.tableCharset()))
+                || !safeStr(liveOrNull.tableCollation()).equalsIgnoreCase(safeStr(target.tableCollation()))) {
+            throw new IllegalStateException(
+                    "目标物理表引擎/字符集/排序规则（"
+                            + safeStr(liveOrNull.engine()) + " / " + safeStr(liveOrNull.tableCharset()) + " / " + safeStr(liveOrNull.tableCollation())
+                            + "）与模型标准（"
+                            + safeStr(target.engine()) + " / " + safeStr(target.tableCharset()) + " / " + safeStr(target.tableCollation())
+                            + "）不一致，V1 暂不支持自动变更表级字符集，请先手工对齐后再物化");
         }
 
         boolean isLargeTable = (liveOrNull.estimatedRows() != null && liveOrNull.estimatedRows() > DEFAULT_LARGE_TABLE_ROWS)
@@ -410,6 +426,10 @@ public class Mysql8Dialect implements EngineDialect {
         if (col.defaultKind() == DefaultKind.EXPRESSION && col.defaultValue() != null) {
             sb.append(" DEFAULT ").append(col.defaultValue());
         } else if (col.defaultKind() == DefaultKind.LITERAL && col.defaultValue() != null) {
+            if (isNoLiteralDefaultType(col.canonicalType())) {
+                throw new IllegalArgumentException(
+                        "MySQL 8.0 不支持为 " + col.canonicalType() + " 字段 `" + col.normalizedName() + "` 设置字面量默认值");
+            }
             sb.append(" DEFAULT '").append(escapeSqlString(col.defaultValue())).append("'");
         }
         if (col.onUpdateCurrentTimestamp()) {
@@ -419,6 +439,35 @@ public class Mysql8Dialect implements EngineDialect {
             sb.append(" COMMENT '").append(escapeSqlString(col.dbComment())).append("'");
         }
         return sb.toString();
+    }
+
+    public record ParsedColumnType(String baseType, Integer lengthVal, Integer scaleVal) {}
+
+    private static final Pattern CANONICAL_TYPE_ARGS_PATTERN =
+            Pattern.compile("^([a-z0-9_]+)(?:\\((\\d+)(?:,(\\d+))?\\))?$");
+
+    public static ParsedColumnType parseCanonicalType(String canonicalType) {
+        if ("tinyint(1)".equals(canonicalType)) {
+            return new ParsedColumnType("tinyint(1)", null, null);
+        }
+        Matcher m = CANONICAL_TYPE_ARGS_PATTERN.matcher(canonicalType);
+        if (m.matches()) {
+            return new ParsedColumnType(
+                    m.group(1),
+                    m.group(2) != null ? Integer.parseInt(m.group(2)) : null,
+                    m.group(3) != null ? Integer.parseInt(m.group(3)) : null
+            );
+        }
+        return new ParsedColumnType(canonicalType, null, null);
+    }
+
+    public static boolean isNoLiteralDefaultType(String typeStr) {
+        if (typeStr == null) return false;
+        String base = typeStr.trim().toLowerCase(Locale.ROOT);
+        int paren = base.indexOf('(');
+        if (paren > 0) base = base.substring(0, paren);
+        return Set.of("text", "tinytext", "mediumtext", "longtext",
+                "blob", "tinyblob", "mediumblob", "longblob", "json").contains(base);
     }
 
     private String normalizeMysqlType(String raw) {

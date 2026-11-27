@@ -1,41 +1,70 @@
 package com.datamodeling.common;
 
+import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.baomidou.mybatisplus.core.toolkit.Wrappers;
+import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
+import com.datamodeling.common.mapper.SysAuditLogMapper;
+import com.datamodeling.common.mapper.SysOutboxEventMapper;
+import com.datamodeling.common.model.entity.SysAuditLogEntity;
+import com.datamodeling.common.model.entity.SysOutboxEventEntity;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Component;
 
+import java.util.List;
+
 /**
- * Append-only audit log and transactional outbox writer (ADR-0004).
+ * Append-only audit log and transactional outbox writer/reader (ADR-0004).
  */
 @Component
 public class AuditAndOutboxWriter {
 
-    private final JdbcTemplate jdbcTemplate;
+    private final SysAuditLogMapper auditLogMapper;
+    private final SysOutboxEventMapper outboxEventMapper;
     private final ObjectMapper objectMapper;
 
-    public AuditAndOutboxWriter(JdbcTemplate jdbcTemplate, ObjectMapper objectMapper) {
-        this.jdbcTemplate = jdbcTemplate;
+    public AuditAndOutboxWriter(
+            SysAuditLogMapper auditLogMapper,
+            SysOutboxEventMapper outboxEventMapper,
+            ObjectMapper objectMapper
+    ) {
+        this.auditLogMapper = auditLogMapper;
+        this.outboxEventMapper = outboxEventMapper;
         this.objectMapper = objectMapper;
     }
 
     public void recordAudit(long tenantId, Long workspaceId, String actorId, String action,
                             String resourceType, String resourceId, Object beforeObj, Object afterObj, String reason) {
-        jdbcTemplate.update("""
-                INSERT INTO sys_audit_log
-                  (tenant_id, workspace_id, actor_id, action, resource_type, resource_id, before_json, after_json, reason)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                tenantId, workspaceId, actorId, action, resourceType, resourceId,
-                toJson(beforeObj), toJson(afterObj), reason);
+        SysAuditLogEntity entity = new SysAuditLogEntity();
+        entity.setTenantId(tenantId);
+        entity.setWorkspaceId(workspaceId);
+        entity.setActorId(actorId);
+        entity.setAction(action);
+        entity.setResourceType(resourceType);
+        entity.setResourceId(resourceId);
+        entity.setBeforeJson(toJson(beforeObj));
+        entity.setAfterJson(toJson(afterObj));
+        entity.setReason(reason);
+        auditLogMapper.insert(entity);
     }
 
     public void enqueueOutbox(long tenantId, String aggregateType, String aggregateId, String eventType, Object payload) {
-        jdbcTemplate.update("""
-                INSERT INTO sys_outbox_event
-                  (tenant_id, aggregate_type, aggregate_id, event_type, payload_json, status)
-                VALUES (?, ?, ?, ?, ?, 'PENDING')
-                """,
-                tenantId, aggregateType, aggregateId, eventType, toJson(payload));
+        SysOutboxEventEntity entity = new SysOutboxEventEntity();
+        entity.setTenantId(tenantId);
+        entity.setAggregateType(aggregateType);
+        entity.setAggregateId(aggregateId);
+        entity.setEventType(eventType);
+        entity.setPayloadJson(toJson(payload));
+        entity.setStatus("PENDING");
+        outboxEventMapper.insert(entity);
+    }
+
+    public List<SysAuditLogEntity> listRecentAuditLogs(long tenantId, Long workspaceId, List<String> resourceTypes, int limit) {
+        LambdaQueryWrapper<SysAuditLogEntity> qw = Wrappers.<SysAuditLogEntity>lambdaQuery()
+                .eq(SysAuditLogEntity::getTenantId, tenantId)
+                .eq(workspaceId != null, SysAuditLogEntity::getWorkspaceId, workspaceId)
+                .in(resourceTypes != null && !resourceTypes.isEmpty(), SysAuditLogEntity::getResourceType, resourceTypes)
+                .orderByDesc(SysAuditLogEntity::getId);
+        return auditLogMapper.selectPage(Page.of(1, limit, false), qw).getRecords();
     }
 
     private String toJson(Object obj) {

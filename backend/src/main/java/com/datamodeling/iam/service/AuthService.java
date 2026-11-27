@@ -1,22 +1,25 @@
 package com.datamodeling.iam.service;
 
+import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import com.datamodeling.common.GlobalExceptionHandler.DomainException;
+import com.datamodeling.iam.mapper.IamSessionMapper;
+import com.datamodeling.iam.mapper.IamSessionMapper.ActiveSessionUserRow;
+import com.datamodeling.iam.mapper.IamUserMapper;
+import com.datamodeling.iam.model.entity.IamSessionEntity;
+import com.datamodeling.iam.model.entity.IamUserEntity;
 import jakarta.annotation.PostConstruct;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
-import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 
 import javax.crypto.SecretKeyFactory;
 import javax.crypto.spec.PBEKeySpec;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
-import java.sql.Timestamp;
 import java.time.LocalDateTime;
 import java.util.Base64;
-import java.util.List;
 import java.util.Optional;
 
 @Service
@@ -26,15 +29,18 @@ public class AuthService {
     private static final int PBKDF2_ITERATIONS = 65536;
     private static final int KEY_LENGTH_BITS = 256;
 
-    private final JdbcTemplate jdbcTemplate;
+    private final IamUserMapper userMapper;
+    private final IamSessionMapper sessionMapper;
     private final String bootstrapAdminPassword;
     private final SecureRandom secureRandom = new SecureRandom();
 
     public AuthService(
-            JdbcTemplate jdbcTemplate,
+            IamUserMapper userMapper,
+            IamSessionMapper sessionMapper,
             @Value("${datamodeling.bootstrap.admin-password:}") String bootstrapAdminPassword
     ) {
-        this.jdbcTemplate = jdbcTemplate;
+        this.userMapper = userMapper;
+        this.sessionMapper = sessionMapper;
         this.bootstrapAdminPassword = bootstrapAdminPassword;
     }
 
@@ -42,78 +48,65 @@ public class AuthService {
     public record LoginResult(String token, UserInfo user) {}
 
     /**
-     * Initializes an admin user only if none exists.
-     * Uses DM_INIT_ADMIN_PASSWORD if configured; otherwise generates a one-time random password.
+     * Initializes an admin user only if none exists and a controlled bootstrap password
+     * is explicitly provided via DM_INIT_ADMIN_PASSWORD (never generates or logs plaintext passwords).
      */
     @PostConstruct
     public void seedDefaultAdmin() {
-        Integer count = jdbcTemplate.queryForObject(
-                "SELECT COUNT(*) FROM iam_user WHERE tenant_id = 1 AND username = 'admin'", Integer.class);
-        if (count == null || count == 0) {
-            boolean generated = (bootstrapAdminPassword == null || bootstrapAdminPassword.isBlank());
-            String initialPassword = generated ? generateRandomPassword() : bootstrapAdminPassword;
-            String hash = hashPassword(initialPassword);
-            jdbcTemplate.update("""
-                    INSERT IGNORE INTO iam_user (tenant_id, username, display_name, password_hash, role_code, status)
-                    VALUES (1, 'admin', '系统管理员', ?, 'TENANT_ADMIN', 'ACTIVE')
-                    """, hash);
-            if (generated) {
-                log.warn("Initialized bootstrap 'admin' account with one-time generated password: {} (please change immediately)", initialPassword);
-            } else {
-                log.info("Initialized bootstrap 'admin' account using configured DM_INIT_ADMIN_PASSWORD");
+        Long count = userMapper.selectCount(Wrappers.<IamUserEntity>lambdaQuery()
+                .eq(IamUserEntity::getTenantId, 1L)
+                .eq(IamUserEntity::getUsername, "admin"));
+        if (count == null || count == 0L) {
+            if (bootstrapAdminPassword == null || bootstrapAdminPassword.isBlank()) {
+                log.warn("Bootstrap 'admin' account not found and DM_INIT_ADMIN_PASSWORD is not configured; "
+                        + "skipping automatic admin creation. Inject DM_INIT_ADMIN_PASSWORD via a controlled secret channel.");
+                return;
             }
+            String hash = hashPassword(bootstrapAdminPassword);
+            userMapper.insertIgnoreBootstrapAdmin(hash);
+            log.info("Initialized bootstrap 'admin' account from controlled configuration");
         }
-    }
-
-    private String generateRandomPassword() {
-        byte[] bytes = new byte[12];
-        secureRandom.nextBytes(bytes);
-        return Base64.getUrlEncoder().withoutPadding().encodeToString(bytes);
     }
 
     public LoginResult login(String username, String password) {
-        List<UserRow> users = jdbcTemplate.query("""
-                SELECT id, tenant_id, username, display_name, password_hash, role_code, status
-                FROM iam_user WHERE tenant_id = 1 AND username = ?
-                """, (rs, r) -> new UserRow(
-                rs.getLong("id"), rs.getLong("tenant_id"), rs.getString("username"),
-                rs.getString("display_name"), rs.getString("password_hash"),
-                rs.getString("role_code"), rs.getString("status")
-        ), username.trim());
+        IamUserEntity u = userMapper.selectOne(Wrappers.<IamUserEntity>lambdaQuery()
+                .eq(IamUserEntity::getTenantId, 1L)
+                .eq(IamUserEntity::getUsername, username.trim())
+                .last("LIMIT 1"));
 
-        if (users.isEmpty() || !"ACTIVE".equals(users.get(0).status()) || !verifyPassword(password, users.get(0).passwordHash())) {
+        if (u == null || !"ACTIVE".equals(u.getStatus()) || !verifyPassword(password, u.getPasswordHash())) {
             throw new DomainException(HttpStatus.UNAUTHORIZED, "用户名或密码错误");
         }
 
-        UserRow u = users.get(0);
         String token = generateToken();
         LocalDateTime expiresAt = LocalDateTime.now().plusDays(7);
-        jdbcTemplate.update("""
-                INSERT INTO iam_session (token, user_id, tenant_id, username, display_name, role_code, expires_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-                """, token, u.id(), u.tenantId(), u.username(), u.displayName(), u.roleCode(), Timestamp.valueOf(expiresAt));
+        IamSessionEntity session = new IamSessionEntity();
+        session.setToken(token);
+        session.setUserId(u.getId());
+        session.setTenantId(u.getTenantId());
+        session.setUsername(u.getUsername());
+        session.setDisplayName(u.getDisplayName());
+        session.setRoleCode(u.getRoleCode());
+        session.setExpiresAt(expiresAt);
+        sessionMapper.insert(session);
 
-        return new LoginResult(token, new UserInfo(u.id(), u.tenantId(), u.username(), u.displayName(), u.roleCode()));
+        return new LoginResult(token, new UserInfo(u.getId(), u.getTenantId(), u.getUsername(), u.getDisplayName(), u.getRoleCode()));
     }
 
     public Optional<UserInfo> resolveToken(String token) {
         if (token == null || token.isBlank()) {
             return Optional.empty();
         }
-        List<UserInfo> list = jdbcTemplate.query("""
-                SELECT user_id, tenant_id, username, display_name, role_code
-                FROM iam_session
-                WHERE token = ? AND expires_at > CURRENT_TIMESTAMP(3)
-                """, (rs, r) -> new UserInfo(
-                rs.getLong("user_id"), rs.getLong("tenant_id"), rs.getString("username"),
-                rs.getString("display_name"), rs.getString("role_code")
-        ), token.trim());
-        return list.isEmpty() ? Optional.empty() : Optional.of(list.get(0));
+        ActiveSessionUserRow row = sessionMapper.selectActiveUserByToken(token.trim());
+        if (row == null) {
+            return Optional.empty();
+        }
+        return Optional.of(new UserInfo(row.getUserId(), row.getTenantId(), row.getUsername(), row.getDisplayName(), row.getRoleCode()));
     }
 
     public void logout(String token) {
         if (token != null && !token.isBlank()) {
-            jdbcTemplate.update("DELETE FROM iam_session WHERE token = ?", token.trim());
+            sessionMapper.deleteById(token.trim());
         }
     }
 
@@ -151,6 +144,4 @@ public class AuthService {
         PBEKeySpec spec = new PBEKeySpec(password, salt, PBKDF2_ITERATIONS, KEY_LENGTH_BITS);
         return SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256").generateSecret(spec).getEncoded();
     }
-
-    private record UserRow(long id, long tenantId, String username, String displayName, String passwordHash, String roleCode, String status) {}
 }

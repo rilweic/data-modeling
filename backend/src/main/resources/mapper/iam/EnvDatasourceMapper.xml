@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.datamodeling.iam.mapper.EnvDatasourceMapper">
+
+    <select id="listDatasourceViews"
+            resultType="com.datamodeling.iam.mapper.EnvDatasourceMapper$DatasourceJoinRow">
+        SELECT d.id, d.workspace_id, d.physical_instance_id, p.engine_type, p.instance_key,
+               p.case_sensitivity_mode, d.name, d.host, d.port, d.username
+        FROM env_datasource d
+        JOIN env_physical_instance p ON p.id = d.physical_instance_id
+        WHERE d.tenant_id = #{tenantId} AND d.workspace_id = #{workspaceId}
+        ORDER BY d.id DESC
+    </select>
+
+    <select id="selectDatasourceSecret"
+            resultType="com.datamodeling.iam.mapper.EnvDatasourceMapper$DatasourceSecretRow">
+        SELECT d.id, d.physical_instance_id, p.engine_type, p.case_sensitivity_mode,
+               d.host, d.port, d.username, d.encrypted_secret
+        FROM env_datasource d
+        JOIN env_physical_instance p ON p.id = d.physical_instance_id
+        WHERE d.tenant_id = #{tenantId}
+          AND d.workspace_id = #{workspaceId}
+          AND d.id = #{datasourceId}
+        LIMIT 1
+    </select>
+
+</mapper>

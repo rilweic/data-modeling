@@ -1,42 +1,75 @@
 package com.datamodeling.modeling.service;
 
+import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import com.datamodeling.common.AuditAndOutboxWriter;
 import com.datamodeling.common.GlobalExceptionHandler.DomainException;
 import com.datamodeling.common.RequestContext;
+import com.datamodeling.common.RoleGuard;
 import com.datamodeling.engine.mysql.Mysql8Dialect;
 import com.datamodeling.engine.spi.CanonicalTableSchema;
 import com.datamodeling.engine.spi.CanonicalTableSchema.CanonicalColumn;
+import com.datamodeling.modeling.mapper.MdlColumnDraftMapper;
+import com.datamodeling.modeling.mapper.MdlColumnVersionMapper;
+import com.datamodeling.modeling.mapper.MdlLayerMapper;
+import com.datamodeling.modeling.mapper.MdlSubjectAreaMapper;
+import com.datamodeling.modeling.mapper.MdlTableDraftMapper;
+import com.datamodeling.modeling.mapper.MdlTableDraftMapper.ModelDraftJoinRow;
+import com.datamodeling.modeling.mapper.MdlTableMapper;
+import com.datamodeling.modeling.mapper.MdlTableTargetLockMapper;
+import com.datamodeling.modeling.mapper.MdlTableVersionMapper;
+import com.datamodeling.modeling.model.entity.MdlColumnDraftEntity;
+import com.datamodeling.modeling.model.entity.MdlColumnVersionEntity;
+import com.datamodeling.modeling.model.entity.MdlLayerEntity;
+import com.datamodeling.modeling.model.entity.MdlSubjectAreaEntity;
+import com.datamodeling.modeling.model.entity.MdlTableDraftEntity;
+import com.datamodeling.modeling.model.entity.MdlTableEntity;
+import com.datamodeling.modeling.model.entity.MdlTableTargetLockEntity;
+import com.datamodeling.modeling.model.entity.MdlTableVersionEntity;
 import com.datamodeling.standards.domain.StandardModels.DataElementVersionSnapshot;
 import com.datamodeling.standards.service.DataElementService;
 import org.springframework.http.HttpStatus;
-import org.springframework.jdbc.core.JdbcTemplate;
-import org.springframework.jdbc.support.GeneratedKeyHolder;
-import org.springframework.jdbc.support.KeyHolder;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
-import java.sql.PreparedStatement;
-import java.sql.Statement;
-import java.sql.Timestamp;
-import java.sql.Types;
 import java.time.LocalDateTime;
 import java.util.*;
 
 @Service
 public class ModelingService {
 
-    private final JdbcTemplate jdbcTemplate;
+    private final MdlSubjectAreaMapper subjectAreaMapper;
+    private final MdlLayerMapper layerMapper;
+    private final MdlTableMapper tableMapper;
+    private final MdlTableDraftMapper tableDraftMapper;
+    private final MdlColumnDraftMapper columnDraftMapper;
+    private final MdlTableVersionMapper tableVersionMapper;
+    private final MdlColumnVersionMapper columnVersionMapper;
+    private final MdlTableTargetLockMapper targetLockMapper;
     private final Mysql8Dialect mysql8Dialect;
     private final DataElementService dataElementService;
     private final AuditAndOutboxWriter auditWriter;
 
     public ModelingService(
-            JdbcTemplate jdbcTemplate,
+            MdlSubjectAreaMapper subjectAreaMapper,
+            MdlLayerMapper layerMapper,
+            MdlTableMapper tableMapper,
+            MdlTableDraftMapper tableDraftMapper,
+            MdlColumnDraftMapper columnDraftMapper,
+            MdlTableVersionMapper tableVersionMapper,
+            MdlColumnVersionMapper columnVersionMapper,
+            MdlTableTargetLockMapper targetLockMapper,
             Mysql8Dialect mysql8Dialect,
             DataElementService dataElementService,
             AuditAndOutboxWriter auditWriter
     ) {
-        this.jdbcTemplate = jdbcTemplate;
+        this.subjectAreaMapper = subjectAreaMapper;
+        this.layerMapper = layerMapper;
+        this.tableMapper = tableMapper;
+        this.tableDraftMapper = tableDraftMapper;
+        this.columnDraftMapper = columnDraftMapper;
+        this.tableVersionMapper = tableVersionMapper;
+        this.columnVersionMapper = columnVersionMapper;
+        this.targetLockMapper = targetLockMapper;
         this.mysql8Dialect = mysql8Dialect;
         this.dataElementService = dataElementService;
         this.auditWriter = auditWriter;
@@ -119,45 +152,73 @@ public class ModelingService {
             List<ModelColumnInput> columns
     ) {}
 
+    public record DataElementColumnUsage(
+            long modelTableId,
+            String tableName,
+            String colName,
+            int pinnedVersion,
+            Long localClassificationId
+    ) {}
+
+    public record ReconciledColumnDraft(
+            int colOrder,
+            String colName,
+            String cnName,
+            String physicalType,
+            Integer lengthVal,
+            Integer scaleVal,
+            boolean unsignedFlag,
+            boolean nullable,
+            boolean isPk,
+            boolean autoIncrement,
+            String defaultKind,
+            String defaultValue,
+            boolean onUpdateCurrentTs,
+            String bizDescription,
+            String dbComment,
+            Long dataElementId,
+            Integer dataElementVersion,
+            Long localClassificationId,
+            String overrideReason,
+            String reviewState
+    ) {}
+
     public List<LayerView> listLayers(long tenantId, long workspaceId) {
-        return jdbcTemplate.query("""
-                SELECT id, code, name, enforcement_level, naming_template, require_word_root
-                FROM mdl_layer WHERE tenant_id = ? AND workspace_id = ? ORDER BY id ASC
-                """, (rs, r) -> new LayerView(
-                rs.getLong("id"), rs.getString("code"), rs.getString("name"),
-                rs.getString("enforcement_level"), rs.getString("naming_template"), rs.getBoolean("require_word_root")
-        ), tenantId, workspaceId);
+        return layerMapper.selectList(Wrappers.<MdlLayerEntity>lambdaQuery()
+                .eq(MdlLayerEntity::getTenantId, tenantId)
+                .eq(MdlLayerEntity::getWorkspaceId, workspaceId)
+                .orderByAsc(MdlLayerEntity::getId))
+                .stream()
+                .map(this::toLayerView)
+                .toList();
     }
 
     public List<SubjectAreaView> listSubjectAreas(long tenantId, long workspaceId) {
-        return jdbcTemplate.query("""
-                SELECT id, parent_id, code, name, owner_id FROM mdl_subject_area
-                WHERE tenant_id = ? AND (workspace_id = ? OR workspace_id IS NULL) ORDER BY id ASC
-                """, (rs, r) -> new SubjectAreaView(
-                rs.getLong("id"), rs.getObject("parent_id", Long.class),
-                rs.getString("code"), rs.getString("name"), rs.getString("owner_id")
-        ), tenantId, workspaceId);
+        return subjectAreaMapper.selectList(Wrappers.<MdlSubjectAreaEntity>lambdaQuery()
+                .eq(MdlSubjectAreaEntity::getTenantId, tenantId)
+                .and(w -> w.eq(MdlSubjectAreaEntity::getWorkspaceId, workspaceId)
+                        .or()
+                        .isNull(MdlSubjectAreaEntity::getWorkspaceId))
+                .orderByAsc(MdlSubjectAreaEntity::getId))
+                .stream()
+                .map(s -> new SubjectAreaView(s.getId(), s.getParentId(), s.getCode(), s.getName(), s.getOwnerId()))
+                .toList();
     }
 
     @Transactional
     public SubjectAreaView createSubjectArea(RequestContext ctx, long workspaceId, Long parentId, String code, String name, String ownerId) {
-        KeyHolder kh = new GeneratedKeyHolder();
-        jdbcTemplate.update(conn -> {
-            PreparedStatement ps = conn.prepareStatement("""
-                    INSERT INTO mdl_subject_area (tenant_id, workspace_id, parent_id, code, name, owner_id, created_by, updated_by)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                    """, Statement.RETURN_GENERATED_KEYS);
-            ps.setLong(1, ctx.tenantId());
-            ps.setLong(2, workspaceId);
-            setNullableLong(ps, 3, parentId);
-            ps.setString(4, code.trim());
-            ps.setString(5, name.trim());
-            ps.setString(6, ownerId == null || ownerId.isBlank() ? ctx.actorId() : ownerId.trim());
-            ps.setString(7, ctx.actorId());
-            ps.setString(8, ctx.actorId());
-            return ps;
-        }, kh);
-        long id = kh.getKey().longValue();
+        MdlSubjectAreaEntity entity = new MdlSubjectAreaEntity();
+        entity.setTenantId(ctx.tenantId());
+        entity.setWorkspaceId(workspaceId);
+        entity.setParentId(parentId);
+        entity.setCode(code.trim());
+        entity.setName(name.trim());
+        entity.setOwnerId(ownerId == null || ownerId.isBlank() ? ctx.actorId() : ownerId.trim());
+        entity.setCreatedBy(ctx.actorId());
+        entity.setUpdatedBy(ctx.actorId());
+        subjectAreaMapper.insert(entity);
+
+        long id = entity.getId();
         auditWriter.recordAudit(ctx.tenantId(), workspaceId, ctx.actorId(), "CREATE_SUBJECT_AREA", "SUBJECT_AREA", String.valueOf(id), null, code.trim() + " / " + name.trim(), null);
         return listSubjectAreas(ctx.tenantId(), workspaceId).stream().filter(s -> s.id() == id).findFirst().orElseThrow();
     }
@@ -167,21 +228,16 @@ public class ModelingService {
         if (parentId != null && parentId == id) {
             throw new DomainException(HttpStatus.BAD_REQUEST, "主题域不能将自身设为父级");
         }
-        int updated = jdbcTemplate.update(conn -> {
-            PreparedStatement ps = conn.prepareStatement("""
-                    UPDATE mdl_subject_area SET parent_id = ?, name = ?, owner_id = ?, updated_by = ?
-                    WHERE tenant_id = ? AND id = ?
-                    """);
-            setNullableLong(ps, 1, parentId);
-            ps.setString(2, name.trim());
-            ps.setString(3, ownerId == null || ownerId.isBlank() ? ctx.actorId() : ownerId.trim());
-            ps.setString(4, ctx.actorId());
-            ps.setLong(5, ctx.tenantId());
-            ps.setLong(6, id);
-            return ps;
-        });
+        int updated = subjectAreaMapper.update(null, Wrappers.<MdlSubjectAreaEntity>lambdaUpdate()
+                .set(MdlSubjectAreaEntity::getParentId, parentId)
+                .set(MdlSubjectAreaEntity::getName, name.trim())
+                .set(MdlSubjectAreaEntity::getOwnerId, ownerId == null || ownerId.isBlank() ? ctx.actorId() : ownerId.trim())
+                .set(MdlSubjectAreaEntity::getUpdatedBy, ctx.actorId())
+                .eq(MdlSubjectAreaEntity::getTenantId, ctx.tenantId())
+                .eq(MdlSubjectAreaEntity::getWorkspaceId, workspaceId)
+                .eq(MdlSubjectAreaEntity::getId, id));
         if (updated == 0) {
-            throw new DomainException(HttpStatus.NOT_FOUND, "主题域不存在: " + id);
+            throw new DomainException(HttpStatus.NOT_FOUND, "主题域不存在或不属于当前工作空间: " + id);
         }
         auditWriter.recordAudit(ctx.tenantId(), workspaceId, ctx.actorId(), "UPDATE_SUBJECT_AREA", "SUBJECT_AREA", String.valueOf(id), null, name.trim(), null);
         return listSubjectAreas(ctx.tenantId(), workspaceId).stream().filter(s -> s.id() == id).findFirst().orElseThrow();
@@ -189,39 +245,48 @@ public class ModelingService {
 
     @Transactional
     public void deleteSubjectArea(RequestContext ctx, long id) {
-        Integer children = jdbcTemplate.queryForObject("SELECT COUNT(*) FROM mdl_subject_area WHERE tenant_id = ? AND parent_id = ?", Integer.class, ctx.tenantId(), id);
-        if (children != null && children > 0) {
+        Long exists = subjectAreaMapper.selectCount(Wrappers.<MdlSubjectAreaEntity>lambdaQuery()
+                .eq(MdlSubjectAreaEntity::getTenantId, ctx.tenantId())
+                .eq(MdlSubjectAreaEntity::getWorkspaceId, RoleGuard.DEFAULT_WORKSPACE_ID)
+                .eq(MdlSubjectAreaEntity::getId, id));
+        if (exists == null || exists == 0L) {
+            throw new DomainException(HttpStatus.NOT_FOUND, "主题域不存在或不属于当前工作空间: " + id);
+        }
+        Long children = subjectAreaMapper.selectCount(Wrappers.<MdlSubjectAreaEntity>lambdaQuery()
+                .eq(MdlSubjectAreaEntity::getTenantId, ctx.tenantId())
+                .eq(MdlSubjectAreaEntity::getParentId, id));
+        if (children != null && children > 0L) {
             throw new DomainException(HttpStatus.CONFLICT, "该主题域下存在子主题域，请先删除子主题域");
         }
-        Integer usedByTables = jdbcTemplate.queryForObject("SELECT COUNT(*) FROM mdl_table WHERE tenant_id = ? AND subject_area_id = ?", Integer.class, ctx.tenantId(), id);
-        if (usedByTables != null && usedByTables > 0) {
+        Long usedByTables = tableMapper.selectCount(Wrappers.<MdlTableEntity>lambdaQuery()
+                .eq(MdlTableEntity::getTenantId, ctx.tenantId())
+                .eq(MdlTableEntity::getSubjectAreaId, id));
+        if (usedByTables != null && usedByTables > 0L) {
             throw new DomainException(HttpStatus.CONFLICT, "该主题域已被 " + usedByTables + " 张模型表引用，无法删除");
         }
-        jdbcTemplate.update("DELETE FROM mdl_subject_area WHERE tenant_id = ? AND id = ?", ctx.tenantId(), id);
-        auditWriter.recordAudit(ctx.tenantId(), null, ctx.actorId(), "DELETE_SUBJECT_AREA", "SUBJECT_AREA", String.valueOf(id), null, "DELETED", null);
+        subjectAreaMapper.delete(Wrappers.<MdlSubjectAreaEntity>lambdaQuery()
+                .eq(MdlSubjectAreaEntity::getTenantId, ctx.tenantId())
+                .eq(MdlSubjectAreaEntity::getWorkspaceId, RoleGuard.DEFAULT_WORKSPACE_ID)
+                .eq(MdlSubjectAreaEntity::getId, id));
+        auditWriter.recordAudit(ctx.tenantId(), RoleGuard.DEFAULT_WORKSPACE_ID, ctx.actorId(), "DELETE_SUBJECT_AREA", "SUBJECT_AREA", String.valueOf(id), null, "DELETED", null);
     }
 
     @Transactional
     public LayerView createLayer(RequestContext ctx, long workspaceId, String code, String name,
                                  String enforcementLevel, String namingTemplate, boolean requireWordRoot) {
-        KeyHolder kh = new GeneratedKeyHolder();
-        jdbcTemplate.update(conn -> {
-            PreparedStatement ps = conn.prepareStatement("""
-                    INSERT INTO mdl_layer (tenant_id, workspace_id, code, name, enforcement_level, naming_template, require_word_root, created_by, updated_by)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """, Statement.RETURN_GENERATED_KEYS);
-            ps.setLong(1, ctx.tenantId());
-            ps.setLong(2, workspaceId);
-            ps.setString(3, code.trim().toUpperCase(Locale.ROOT));
-            ps.setString(4, name.trim());
-            ps.setString(5, enforcementLevel.trim().toUpperCase(Locale.ROOT));
-            ps.setString(6, namingTemplate);
-            ps.setBoolean(7, requireWordRoot);
-            ps.setString(8, ctx.actorId());
-            ps.setString(9, ctx.actorId());
-            return ps;
-        }, kh);
-        long id = kh.getKey().longValue();
+        MdlLayerEntity entity = new MdlLayerEntity();
+        entity.setTenantId(ctx.tenantId());
+        entity.setWorkspaceId(workspaceId);
+        entity.setCode(code.trim().toUpperCase(Locale.ROOT));
+        entity.setName(name.trim());
+        entity.setEnforcementLevel(enforcementLevel.trim().toUpperCase(Locale.ROOT));
+        entity.setNamingTemplate(namingTemplate);
+        entity.setRequireWordRoot(requireWordRoot);
+        entity.setCreatedBy(ctx.actorId());
+        entity.setUpdatedBy(ctx.actorId());
+        layerMapper.insert(entity);
+
+        long id = entity.getId();
         auditWriter.recordAudit(ctx.tenantId(), workspaceId, ctx.actorId(), "CREATE_LAYER", "LAYER", String.valueOf(id), null, code.trim(), null);
         return getLayer(ctx.tenantId(), id);
     }
@@ -229,44 +294,157 @@ public class ModelingService {
     @Transactional
     public LayerView updateLayer(RequestContext ctx, long id, String name, String enforcementLevel,
                                  String namingTemplate, boolean requireWordRoot) {
-        int updated = jdbcTemplate.update("""
-                UPDATE mdl_layer SET name = ?, enforcement_level = ?, naming_template = ?, require_word_root = ?, updated_by = ?
-                WHERE tenant_id = ? AND id = ?
-                """, name.trim(), enforcementLevel.trim().toUpperCase(Locale.ROOT), namingTemplate, requireWordRoot, ctx.actorId(), ctx.tenantId(), id);
+        int updated = layerMapper.update(null, Wrappers.<MdlLayerEntity>lambdaUpdate()
+                .set(MdlLayerEntity::getName, name.trim())
+                .set(MdlLayerEntity::getEnforcementLevel, enforcementLevel.trim().toUpperCase(Locale.ROOT))
+                .set(MdlLayerEntity::getNamingTemplate, namingTemplate)
+                .set(MdlLayerEntity::getRequireWordRoot, requireWordRoot)
+                .set(MdlLayerEntity::getUpdatedBy, ctx.actorId())
+                .eq(MdlLayerEntity::getTenantId, ctx.tenantId())
+                .eq(MdlLayerEntity::getWorkspaceId, RoleGuard.DEFAULT_WORKSPACE_ID)
+                .eq(MdlLayerEntity::getId, id));
         if (updated == 0) {
-            throw new DomainException(HttpStatus.NOT_FOUND, "数仓分层不存在: " + id);
+            throw new DomainException(HttpStatus.NOT_FOUND, "数仓分层不存在或不属于当前工作空间: " + id);
         }
-        auditWriter.recordAudit(ctx.tenantId(), null, ctx.actorId(), "UPDATE_LAYER", "LAYER", String.valueOf(id), null, name.trim() + " / " + enforcementLevel, null);
+        auditWriter.recordAudit(ctx.tenantId(), RoleGuard.DEFAULT_WORKSPACE_ID, ctx.actorId(), "UPDATE_LAYER", "LAYER", String.valueOf(id), null, name.trim() + " / " + enforcementLevel, null);
         return getLayer(ctx.tenantId(), id);
     }
 
     public List<ModelTableSummary> listModelTables(long tenantId, long workspaceId) {
-        return jdbcTemplate.query("""
-                SELECT t.id, t.workspace_id, t.subject_area_id, t.layer_id, l.code AS layer_code,
-                       t.engine_type, t.logical_db_name, t.table_name, t.cn_name, t.table_type,
-                       t.latest_published_version, t.status
-                FROM mdl_table t
-                JOIN mdl_layer l ON l.id = t.layer_id
-                WHERE t.tenant_id = ? AND t.workspace_id = ?
-                ORDER BY t.id DESC
-                """, (rs, r) -> {
-            long id = rs.getLong("id");
-            int latestVer = rs.getInt("latest_published_version");
-            boolean dirty = latestVer <= 0 || hasUnpublishedChanges(tenantId, id, latestVer);
-            return new ModelTableSummary(
-                    id, rs.getLong("workspace_id"), rs.getObject("subject_area_id", Long.class),
-                    rs.getLong("layer_id"), rs.getString("layer_code"), rs.getString("engine_type"),
-                    rs.getString("logical_db_name"), rs.getString("table_name"), rs.getString("cn_name"),
-                    rs.getString("table_type"), latestVer, dirty, rs.getString("status")
-            );
-        }, tenantId, workspaceId);
+        return tableMapper.listModelTableRows(tenantId, workspaceId).stream()
+                .map(r -> {
+                    long id = r.getId();
+                    int latestVer = r.getLatestPublishedVersion() == null ? 0 : r.getLatestPublishedVersion();
+                    boolean dirty = latestVer <= 0 || hasUnpublishedChanges(tenantId, id, latestVer);
+                    return new ModelTableSummary(
+                            id, r.getWorkspaceId(), r.getSubjectAreaId(), r.getLayerId(), r.getLayerCode(),
+                            r.getEngineType(), r.getLogicalDbName(), r.getTableName(), r.getCnName(),
+                            r.getTableType(), latestVer, dirty, r.getStatus());
+                })
+                .toList();
+    }
+
+    public record ModelTableIdentity(
+            long id,
+            long workspaceId,
+            String engineType,
+            String logicalDbName,
+            String tableName
+    ) {}
+
+    public ModelTableIdentity findTableIdentity(long tenantId, long workspaceId, long modelTableId) {
+        MdlTableEntity tbl = tableMapper.selectOne(Wrappers.<MdlTableEntity>lambdaQuery()
+                .select(MdlTableEntity::getId, MdlTableEntity::getWorkspaceId,
+                        MdlTableEntity::getEngineType, MdlTableEntity::getLogicalDbName, MdlTableEntity::getTableName)
+                .eq(MdlTableEntity::getTenantId, tenantId)
+                .eq(MdlTableEntity::getWorkspaceId, workspaceId)
+                .eq(MdlTableEntity::getId, modelTableId)
+                .last("LIMIT 1"));
+        if (tbl == null) {
+            return null;
+        }
+        return new ModelTableIdentity(tbl.getId(), tbl.getWorkspaceId(), tbl.getEngineType(), tbl.getLogicalDbName(), tbl.getTableName());
+    }
+
+    public Map<Long, String> listTableNamesInWorkspace(long tenantId, long workspaceId) {
+        List<MdlTableEntity> list = tableMapper.selectList(Wrappers.<MdlTableEntity>lambdaQuery()
+                .select(MdlTableEntity::getId, MdlTableEntity::getTableName)
+                .eq(MdlTableEntity::getTenantId, tenantId)
+                .eq(MdlTableEntity::getWorkspaceId, workspaceId));
+        Map<Long, String> map = new HashMap<>(list.size());
+        for (MdlTableEntity t : list) {
+            map.put(t.getId(), t.getTableName());
+        }
+        return map;
+    }
+
+    public void requireTableInWorkspace(long tenantId, long workspaceId, long modelTableId) {
+        Long cnt = tableMapper.selectCount(Wrappers.<MdlTableEntity>lambdaQuery()
+                .eq(MdlTableEntity::getTenantId, tenantId)
+                .eq(MdlTableEntity::getWorkspaceId, workspaceId)
+                .eq(MdlTableEntity::getId, modelTableId));
+        if (cnt == null || cnt == 0L) {
+            throw new DomainException(HttpStatus.NOT_FOUND, "模型表不存在或不属于当前工作空间");
+        }
+    }
+
+    public void claimOrVerifyTargetOwner(RequestContext ctx, long physicalInstanceId, String targetKey,
+                                         long modelTableId, long environmentId) {
+        MdlTableTargetLockEntity existing = targetLockMapper.selectOne(Wrappers.<MdlTableTargetLockEntity>lambdaQuery()
+                .eq(MdlTableTargetLockEntity::getTenantId, ctx.tenantId())
+                .eq(MdlTableTargetLockEntity::getPhysicalInstanceId, physicalInstanceId)
+                .eq(MdlTableTargetLockEntity::getCanonicalTargetKey, targetKey)
+                .last("LIMIT 1"));
+        if (existing == null) {
+            MdlTableTargetLockEntity entity = new MdlTableTargetLockEntity();
+            entity.setTenantId(ctx.tenantId());
+            entity.setPhysicalInstanceId(physicalInstanceId);
+            entity.setCanonicalTargetKey(targetKey);
+            entity.setModelTableId(modelTableId);
+            entity.setEnvironmentId(environmentId);
+            entity.setCreatedBy(ctx.actorId());
+            targetLockMapper.insert(entity);
+        } else if (!Objects.equals(existing.getModelTableId(), modelTableId)) {
+            throw new DomainException(HttpStatus.CONFLICT,
+                    "物理目标 [" + targetKey + "] 已被模型表 #" + existing.getModelTableId() + " 独占纳管，禁止重复纳管");
+        }
+    }
+
+    public List<DataElementColumnUsage> listDraftColumnsByDataElement(long tenantId, long dataElementId) {
+        return columnDraftMapper.listDraftColumnsByDataElement(tenantId, dataElementId).stream()
+                .map(r -> new DataElementColumnUsage(
+                        r.getModelTableId(),
+                        r.getTableName(),
+                        r.getColName(),
+                        r.getDataElementVersion() == null ? 0 : r.getDataElementVersion(),
+                        r.getLocalClassificationId()))
+                .toList();
+    }
+
+    @Transactional
+    public void applyLiveReconciliationToDraft(RequestContext ctx, long modelTableId, String liveDbComment,
+                                               List<ReconciledColumnDraft> columns) {
+        columnDraftMapper.delete(Wrappers.<MdlColumnDraftEntity>lambdaQuery()
+                .eq(MdlColumnDraftEntity::getTenantId, ctx.tenantId())
+                .eq(MdlColumnDraftEntity::getModelTableId, modelTableId));
+
+        for (ReconciledColumnDraft col : columns) {
+            MdlColumnDraftEntity e = new MdlColumnDraftEntity();
+            e.setTenantId(ctx.tenantId());
+            e.setModelTableId(modelTableId);
+            e.setColOrder(col.colOrder());
+            e.setColName(col.colName());
+            e.setCnName(col.cnName());
+            e.setPhysicalType(col.physicalType());
+            e.setLengthVal(col.lengthVal());
+            e.setScaleVal(col.scaleVal());
+            e.setUnsignedFlag(col.unsignedFlag());
+            e.setNullable(col.nullable());
+            e.setIsPk(col.isPk());
+            e.setAutoIncrement(col.autoIncrement());
+            e.setDefaultKind(col.defaultKind());
+            e.setDefaultValue(col.defaultValue());
+            e.setOnUpdateCurrentTs(col.onUpdateCurrentTs());
+            e.setBizDescription(col.bizDescription());
+            e.setDbComment(col.dbComment());
+            e.setDataElementId(col.dataElementId());
+            e.setDataElementVersion(col.dataElementVersion());
+            e.setLocalClassificationId(col.localClassificationId());
+            e.setOverrideReason(col.overrideReason());
+            e.setReviewState(col.reviewState());
+            columnDraftMapper.insert(e);
+        }
+
+        tableDraftMapper.updateDraftOnReconcile(ctx.tenantId(), modelTableId, liveDbComment, ctx.actorId());
     }
 
     public boolean hasUnpublishedChanges(long tenantId, long modelTableId) {
-        Integer latestVer = jdbcTemplate.queryForObject(
-                "SELECT latest_published_version FROM mdl_table WHERE tenant_id = ? AND id = ?",
-                Integer.class, tenantId, modelTableId);
-        int ver = latestVer == null ? 0 : latestVer;
+        MdlTableEntity tbl = tableMapper.selectOne(Wrappers.<MdlTableEntity>lambdaQuery()
+                .select(MdlTableEntity::getLatestPublishedVersion)
+                .eq(MdlTableEntity::getTenantId, tenantId)
+                .eq(MdlTableEntity::getId, modelTableId)
+                .last("LIMIT 1"));
+        int ver = (tbl == null || tbl.getLatestPublishedVersion() == null) ? 0 : tbl.getLatestPublishedVersion();
         return ver <= 0 || hasUnpublishedChanges(tenantId, modelTableId, ver);
     }
 
@@ -323,12 +501,15 @@ public class ModelingService {
     }
 
     public Optional<Long> findTableId(long tenantId, long workspaceId, String engineType, String logicalDbName, String tableName) {
-        List<Long> ids = jdbcTemplate.query("""
-                SELECT id FROM mdl_table
-                WHERE tenant_id = ? AND workspace_id = ? AND engine_type = ? AND logical_db_name = ? AND table_name = ?
-                """, (rs, r) -> rs.getLong("id"),
-                tenantId, workspaceId, engineType, logicalDbName.trim(), tableName.trim());
-        return ids.isEmpty() ? Optional.empty() : Optional.of(ids.get(0));
+        MdlTableEntity tbl = tableMapper.selectOne(Wrappers.<MdlTableEntity>lambdaQuery()
+                .select(MdlTableEntity::getId)
+                .eq(MdlTableEntity::getTenantId, tenantId)
+                .eq(MdlTableEntity::getWorkspaceId, workspaceId)
+                .eq(MdlTableEntity::getEngineType, engineType)
+                .eq(MdlTableEntity::getLogicalDbName, logicalDbName.trim())
+                .eq(MdlTableEntity::getTableName, tableName.trim())
+                .last("LIMIT 1"));
+        return tbl == null ? Optional.empty() : Optional.of(tbl.getId());
     }
 
     @Transactional
@@ -338,100 +519,79 @@ public class ModelingService {
         LayerView layer = getLayer(ctx.tenantId(), layerId);
         validateColumnsAgainstStandards(ctx.tenantId(), layer, columns);
 
-        KeyHolder kh = new GeneratedKeyHolder();
-        jdbcTemplate.update(conn -> {
-            PreparedStatement ps = conn.prepareStatement("""
-                    INSERT INTO mdl_table
-                      (tenant_id, workspace_id, subject_area_id, layer_id, engine_type, logical_db_name,
-                       table_name, cn_name, table_type, latest_published_version, status, created_by, updated_by)
-                    VALUES (?, ?, ?, ?, 'MYSQL', ?, ?, ?, ?, 0, 'ACTIVE', ?, ?)
-                    """, Statement.RETURN_GENERATED_KEYS);
-            ps.setLong(1, ctx.tenantId());
-            ps.setLong(2, workspaceId);
-            setNullableLong(ps, 3, subjectAreaId);
-            ps.setLong(4, layerId);
-            ps.setString(5, logicalDbName.trim());
-            ps.setString(6, tableName.trim());
-            ps.setString(7, cnName.trim());
-            ps.setString(8, (tableType == null || tableType.isBlank()) ? "NORMAL" : tableType);
-            ps.setString(9, ctx.actorId());
-            ps.setString(10, ctx.actorId());
-            return ps;
-        }, kh);
+        String normType = (tableType == null || tableType.isBlank()) ? "NORMAL" : tableType;
+        MdlTableEntity tbl = new MdlTableEntity();
+        tbl.setTenantId(ctx.tenantId());
+        tbl.setWorkspaceId(workspaceId);
+        tbl.setSubjectAreaId(subjectAreaId);
+        tbl.setLayerId(layerId);
+        tbl.setEngineType("MYSQL");
+        tbl.setLogicalDbName(logicalDbName.trim());
+        tbl.setTableName(tableName.trim());
+        tbl.setCnName(cnName.trim());
+        tbl.setTableType(normType);
+        tbl.setLatestPublishedVersion(0);
+        tbl.setStatus("ACTIVE");
+        tbl.setCreatedBy(ctx.actorId());
+        tbl.setUpdatedBy(ctx.actorId());
+        tableMapper.insert(tbl);
 
-        long tableId = kh.getKey().longValue();
-        jdbcTemplate.update(conn -> {
-            PreparedStatement ps = conn.prepareStatement("""
-                    INSERT INTO mdl_table_draft
-                      (tenant_id, model_table_id, base_version_no, subject_area_id, layer_id, table_name, cn_name,
-                       table_type, biz_description, db_comment, draft_source, lock_version, created_by, updated_by)
-                    VALUES (?, ?, 0, ?, ?, ?, ?, ?, ?, ?, 'USER_EDIT', 1, ?, ?)
-                    """);
-            ps.setLong(1, ctx.tenantId());
-            ps.setLong(2, tableId);
-            setNullableLong(ps, 3, subjectAreaId);
-            ps.setLong(4, layerId);
-            ps.setString(5, tableName.trim());
-            ps.setString(6, cnName.trim());
-            ps.setString(7, (tableType == null || tableType.isBlank()) ? "NORMAL" : tableType);
-            ps.setString(8, bizDescription);
-            ps.setString(9, dbComment);
-            ps.setString(10, ctx.actorId());
-            ps.setString(11, ctx.actorId());
-            return ps;
-        });
+        long tableId = tbl.getId();
+        MdlTableDraftEntity draft = new MdlTableDraftEntity();
+        draft.setTenantId(ctx.tenantId());
+        draft.setModelTableId(tableId);
+        draft.setBaseVersionNo(0);
+        draft.setSubjectAreaId(subjectAreaId);
+        draft.setLayerId(layerId);
+        draft.setTableName(tableName.trim());
+        draft.setCnName(cnName.trim());
+        draft.setTableType(normType);
+        draft.setBizDescription(bizDescription);
+        draft.setDbComment(dbComment);
+        draft.setDraftSource("USER_EDIT");
+        draft.setLockVersion(1);
+        draft.setCreatedBy(ctx.actorId());
+        draft.setUpdatedBy(ctx.actorId());
+        tableDraftMapper.insert(draft);
 
         replaceDraftColumns(ctx.tenantId(), tableId, columns);
         return getDraft(ctx.tenantId(), tableId);
     }
 
     public ModelDraftView getDraft(long tenantId, long modelTableId) {
-        List<ModelDraftView> list = jdbcTemplate.query("""
-                SELECT t.id, t.engine_type, t.logical_db_name, d.base_version_no, d.subject_area_id, d.layer_id,
-                       d.table_name, d.cn_name, d.table_type, d.biz_description, d.db_comment, d.lock_version
-                FROM mdl_table t
-                JOIN mdl_table_draft d ON d.model_table_id = t.id
-                WHERE t.tenant_id = ? AND t.id = ?
-                """, (rs, r) -> new ModelDraftView(
-                rs.getLong("id"), rs.getInt("base_version_no"), rs.getObject("subject_area_id", Long.class),
-                rs.getLong("layer_id"), rs.getString("engine_type"), rs.getString("logical_db_name"),
-                rs.getString("table_name"), rs.getString("cn_name"), rs.getString("table_type"),
-                rs.getString("biz_description"), rs.getString("db_comment"), rs.getInt("lock_version"),
-                loadDraftColumns(tenantId, modelTableId)
-        ), tenantId, modelTableId);
-        if (list.isEmpty()) {
+        ModelDraftJoinRow r = tableDraftMapper.selectDraftWithTable(tenantId, RoleGuard.DEFAULT_WORKSPACE_ID, modelTableId);
+        if (r == null) {
             throw new DomainException(HttpStatus.NOT_FOUND, "Model table draft not found: " + modelTableId);
         }
-        return list.get(0);
+        return new ModelDraftView(
+                r.getId(),
+                r.getBaseVersionNo() == null ? 0 : r.getBaseVersionNo(),
+                r.getSubjectAreaId(),
+                r.getLayerId(),
+                r.getEngineType(),
+                r.getLogicalDbName(),
+                r.getTableName(),
+                r.getCnName(),
+                r.getTableType(),
+                r.getBizDescription(),
+                r.getDbComment(),
+                r.getLockVersion() == null ? 1 : r.getLockVersion(),
+                loadDraftColumns(tenantId, modelTableId)
+        );
     }
 
     @Transactional
     public ModelDraftView saveDraft(RequestContext ctx, long modelTableId, Long subjectAreaId, long layerId,
                                     String tableName, String cnName, String tableType, String bizDescription,
                                     String dbComment, int expectedLockVersion, List<ModelColumnInput> columns) {
+        // Ensure target table belongs to the active workspace before updating draft
+        getDraft(ctx.tenantId(), modelTableId);
         LayerView layer = getLayer(ctx.tenantId(), layerId);
         validateColumnsAgainstStandards(ctx.tenantId(), layer, columns);
 
-        int updated = jdbcTemplate.update(conn -> {
-            PreparedStatement ps = conn.prepareStatement("""
-                    UPDATE mdl_table_draft
-                    SET subject_area_id = ?, layer_id = ?, table_name = ?, cn_name = ?, table_type = ?,
-                        biz_description = ?, db_comment = ?, lock_version = lock_version + 1, updated_by = ?
-                    WHERE tenant_id = ? AND model_table_id = ? AND lock_version = ?
-                    """);
-            setNullableLong(ps, 1, subjectAreaId);
-            ps.setLong(2, layerId);
-            ps.setString(3, tableName.trim());
-            ps.setString(4, cnName.trim());
-            ps.setString(5, tableType);
-            ps.setString(6, bizDescription);
-            ps.setString(7, dbComment);
-            ps.setString(8, ctx.actorId());
-            ps.setLong(9, ctx.tenantId());
-            ps.setLong(10, modelTableId);
-            ps.setInt(11, expectedLockVersion);
-            return ps;
-        });
+        int updated = tableDraftMapper.updateDraftOptimistic(
+                ctx.tenantId(), modelTableId, subjectAreaId, layerId, tableName.trim(), cnName.trim(),
+                tableType, bizDescription, dbComment, ctx.actorId(), expectedLockVersion);
         if (updated == 0) {
             throw new DomainException(HttpStatus.CONFLICT, "Model draft modified concurrently or not found");
         }
@@ -449,9 +609,7 @@ public class ModelingService {
         LayerView layer = getLayer(ctx.tenantId(), draft.layerId());
         validateColumnsAgainstStandards(ctx.tenantId(), layer, draft.columns());
 
-        Integer latestVer = jdbcTemplate.queryForObject(
-                "SELECT latest_published_version FROM mdl_table WHERE tenant_id = ? AND id = ? FOR UPDATE",
-                Integer.class, ctx.tenantId(), modelTableId);
+        Integer latestVer = tableMapper.selectLatestPublishedVersionForUpdate(ctx.tenantId(), modelTableId);
         int prevVer = latestVer == null ? 0 : latestVer;
         int nextVer = prevVer + 1;
 
@@ -471,116 +629,89 @@ public class ModelingService {
             }
         }
 
-        KeyHolder verKh = new GeneratedKeyHolder();
-        String finalChangeType = changeType;
-        jdbcTemplate.update(conn -> {
-            PreparedStatement ps = conn.prepareStatement("""
-                    INSERT INTO mdl_table_version
-                      (tenant_id, model_table_id, version_no, change_type, subject_area_id, layer_id,
-                       engine_type, logical_db_name, table_name, cn_name, table_type, biz_description,
-                       db_comment, canonical_schema_hash, published_by)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """, Statement.RETURN_GENERATED_KEYS);
-            ps.setLong(1, ctx.tenantId());
-            ps.setLong(2, modelTableId);
-            ps.setInt(3, nextVer);
-            ps.setString(4, finalChangeType);
-            setNullableLong(ps, 5, draft.subjectAreaId());
-            ps.setLong(6, draft.layerId());
-            ps.setString(7, draft.engineType());
-            ps.setString(8, draft.logicalDbName());
-            ps.setString(9, draft.tableName());
-            ps.setString(10, draft.cnName());
-            ps.setString(11, draft.tableType());
-            ps.setString(12, draft.bizDescription());
-            ps.setString(13, draft.dbComment());
-            ps.setString(14, schemaHash);
-            ps.setString(15, ctx.actorId());
-            return ps;
-        }, verKh);
+        MdlTableVersionEntity verEntity = new MdlTableVersionEntity();
+        verEntity.setTenantId(ctx.tenantId());
+        verEntity.setModelTableId(modelTableId);
+        verEntity.setVersionNo(nextVer);
+        verEntity.setChangeType(changeType);
+        verEntity.setSubjectAreaId(draft.subjectAreaId());
+        verEntity.setLayerId(draft.layerId());
+        verEntity.setEngineType(draft.engineType());
+        verEntity.setLogicalDbName(draft.logicalDbName());
+        verEntity.setTableName(draft.tableName());
+        verEntity.setCnName(draft.cnName());
+        verEntity.setTableType(draft.tableType());
+        verEntity.setBizDescription(draft.bizDescription());
+        verEntity.setDbComment(draft.dbComment());
+        verEntity.setCanonicalSchemaHash(schemaHash);
+        verEntity.setPublishedBy(ctx.actorId());
+        tableVersionMapper.insert(verEntity);
 
-        long versionId = verKh.getKey().longValue();
+        long versionId = verEntity.getId();
         for (ModelColumnInput col : draft.columns()) {
             Long pinnedClassId = null;
             if (col.dataElementId() != null && col.dataElementVersion() != null) {
                 DataElementVersionSnapshot deVer = dataElementService.getVersion(ctx.tenantId(), col.dataElementId(), col.dataElementVersion());
                 pinnedClassId = deVer.classificationId();
             }
-            Long finalPinnedClassId = pinnedClassId;
-            jdbcTemplate.update(conn -> {
-                PreparedStatement ps = conn.prepareStatement("""
-                        INSERT INTO mdl_column_version
-                          (tenant_id, model_table_version_id, col_order, col_name, cn_name, physical_type,
-                           length_val, scale_val, unsigned_flag, nullable, is_pk, auto_increment,
-                           default_kind, default_value, on_update_current_ts, biz_description, db_comment,
-                           data_element_id, data_element_version, pinned_classification_id, local_classification_id, override_reason)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        """);
-                ps.setLong(1, ctx.tenantId());
-                ps.setLong(2, versionId);
-                ps.setInt(3, col.colOrder());
-                ps.setString(4, col.colName().trim().toLowerCase(Locale.ROOT));
-                ps.setString(5, col.cnName());
-                ps.setString(6, col.physicalType().trim());
-                setNullableInt(ps, 7, col.lengthVal());
-                setNullableInt(ps, 8, col.scaleVal());
-                ps.setBoolean(9, col.unsignedFlag());
-                ps.setBoolean(10, col.isPk() ? false : col.nullable());
-                ps.setBoolean(11, col.isPk());
-                ps.setBoolean(12, col.autoIncrement());
-                ps.setString(13, (col.defaultKind() == null || col.defaultKind().isBlank()) ? "NONE" : col.defaultKind());
-                ps.setString(14, col.defaultValue());
-                ps.setBoolean(15, col.onUpdateCurrentTs());
-                ps.setString(16, col.bizDescription());
-                ps.setString(17, col.dbComment());
-                setNullableLong(ps, 18, col.dataElementId());
-                setNullableInt(ps, 19, col.dataElementVersion());
-                setNullableLong(ps, 20, finalPinnedClassId);
-                setNullableLong(ps, 21, col.localClassificationId());
-                ps.setString(22, col.overrideReason());
-                return ps;
-            });
+            MdlColumnVersionEntity colVer = new MdlColumnVersionEntity();
+            colVer.setTenantId(ctx.tenantId());
+            colVer.setModelTableVersionId(versionId);
+            colVer.setColOrder(col.colOrder());
+            colVer.setColName(col.colName().trim().toLowerCase(Locale.ROOT));
+            colVer.setCnName(col.cnName());
+            colVer.setPhysicalType(col.physicalType().trim());
+            colVer.setLengthVal(col.lengthVal());
+            colVer.setScaleVal(col.scaleVal());
+            colVer.setUnsignedFlag(col.unsignedFlag());
+            colVer.setNullable(!col.isPk() && col.nullable());
+            colVer.setIsPk(col.isPk());
+            colVer.setAutoIncrement(col.autoIncrement());
+            colVer.setDefaultKind((col.defaultKind() == null || col.defaultKind().isBlank()) ? "NONE" : col.defaultKind());
+            colVer.setDefaultValue(col.defaultValue());
+            colVer.setOnUpdateCurrentTs(col.onUpdateCurrentTs());
+            colVer.setBizDescription(col.bizDescription());
+            colVer.setDbComment(col.dbComment());
+            colVer.setDataElementId(col.dataElementId());
+            colVer.setDataElementVersion(col.dataElementVersion());
+            colVer.setPinnedClassificationId(pinnedClassId);
+            colVer.setLocalClassificationId(col.localClassificationId());
+            colVer.setOverrideReason(col.overrideReason());
+            columnVersionMapper.insert(colVer);
         }
 
-        jdbcTemplate.update("""
-                UPDATE mdl_table
-                SET subject_area_id = ?, layer_id = ?, table_name = ?, cn_name = ?, table_type = ?,
-                    latest_published_version = ?, updated_by = ?
-                WHERE tenant_id = ? AND id = ?
-                """, draft.subjectAreaId(), draft.layerId(), draft.tableName(), draft.cnName(),
-                draft.tableType(), nextVer, ctx.actorId(), ctx.tenantId(), modelTableId);
+        tableMapper.update(null, Wrappers.<MdlTableEntity>lambdaUpdate()
+                .set(MdlTableEntity::getSubjectAreaId, draft.subjectAreaId())
+                .set(MdlTableEntity::getLayerId, draft.layerId())
+                .set(MdlTableEntity::getTableName, draft.tableName())
+                .set(MdlTableEntity::getCnName, draft.cnName())
+                .set(MdlTableEntity::getTableType, draft.tableType())
+                .set(MdlTableEntity::getLatestPublishedVersion, nextVer)
+                .set(MdlTableEntity::getUpdatedBy, ctx.actorId())
+                .eq(MdlTableEntity::getTenantId, ctx.tenantId())
+                .eq(MdlTableEntity::getId, modelTableId));
 
-        jdbcTemplate.update("UPDATE mdl_table_draft SET base_version_no = ? WHERE tenant_id = ? AND model_table_id = ?",
-                nextVer, ctx.tenantId(), modelTableId);
+        tableDraftMapper.update(null, Wrappers.<MdlTableDraftEntity>lambdaUpdate()
+                .set(MdlTableDraftEntity::getBaseVersionNo, nextVer)
+                .eq(MdlTableDraftEntity::getTenantId, ctx.tenantId())
+                .eq(MdlTableDraftEntity::getModelTableId, modelTableId));
 
         ModelVersionSnapshot snapshot = getVersion(ctx.tenantId(), modelTableId, nextVer);
         auditWriter.recordAudit(ctx.tenantId(), 1L, ctx.actorId(), "PUBLISH_MODEL_VERSION", "MODEL_TABLE",
-                modelTableId + "@v" + nextVer, null, snapshot, finalChangeType);
+                modelTableId + "@v" + nextVer, null, snapshot, changeType);
         auditWriter.enqueueOutbox(ctx.tenantId(), "MODEL_TABLE", String.valueOf(modelTableId), "MODEL_VERSION_PUBLISHED", snapshot);
         return snapshot;
     }
 
     public List<ModelVersionSnapshot> listVersions(long tenantId, long modelTableId) {
-        return jdbcTemplate.query("""
-                SELECT id, model_table_id, version_no, change_type, subject_area_id, layer_id,
-                       engine_type, logical_db_name, table_name, cn_name, table_type, biz_description,
-                       db_comment, canonical_schema_hash, published_by, published_at
-                FROM mdl_table_version
-                WHERE tenant_id = ? AND model_table_id = ?
-                ORDER BY version_no DESC
-                """, (rs, r) -> {
-            long verId = rs.getLong("id");
-            Timestamp pubTs = rs.getTimestamp("published_at");
-            return new ModelVersionSnapshot(
-                    verId, rs.getLong("model_table_id"), rs.getInt("version_no"), rs.getString("change_type"),
-                    rs.getObject("subject_area_id", Long.class), rs.getLong("layer_id"),
-                    rs.getString("engine_type"), rs.getString("logical_db_name"), rs.getString("table_name"),
-                    rs.getString("cn_name"), rs.getString("table_type"), rs.getString("biz_description"),
-                    rs.getString("db_comment"), rs.getString("canonical_schema_hash"), rs.getString("published_by"),
-                    pubTs == null ? null : pubTs.toLocalDateTime(),
-                    loadVersionColumns(tenantId, verId)
-            );
-        }, tenantId, modelTableId);
+        return tableVersionMapper.listVersionsInWorkspace(tenantId, RoleGuard.DEFAULT_WORKSPACE_ID, modelTableId).stream()
+                .map(v -> new ModelVersionSnapshot(
+                        v.getId(), v.getModelTableId(), v.getVersionNo(), v.getChangeType(),
+                        v.getSubjectAreaId(), v.getLayerId(), v.getEngineType(), v.getLogicalDbName(),
+                        v.getTableName(), v.getCnName(), v.getTableType(), v.getBizDescription(),
+                        v.getDbComment(), v.getCanonicalSchemaHash(), v.getPublishedBy(), v.getPublishedAt(),
+                        loadVersionColumns(tenantId, v.getId())))
+                .toList();
     }
 
     public ModelVersionSnapshot getVersion(long tenantId, long modelTableId, int versionNo) {
@@ -652,6 +783,12 @@ public class ModelingService {
     private void validateColumnsAgainstStandards(long tenantId, LayerView layer, List<ModelColumnInput> columns) {
         boolean strict = "STRICT".equalsIgnoreCase(layer.enforcementLevel());
         for (ModelColumnInput col : columns) {
+            if ("LITERAL".equalsIgnoreCase(col.defaultKind())
+                    && col.defaultValue() != null && !col.defaultValue().isEmpty()
+                    && Mysql8Dialect.isNoLiteralDefaultType(col.physicalType())) {
+                throw new DomainException(HttpStatus.BAD_REQUEST,
+                        "MySQL 8.0 不支持为 " + col.physicalType() + " 字段 `" + col.colName() + "` 设置字面量默认值");
+            }
             boolean hasId = col.dataElementId() != null;
             boolean hasVer = col.dataElementVersion() != null;
             if (hasId != hasVer) {
@@ -666,22 +803,36 @@ public class ModelingService {
                 continue;
             }
 
-            // Enforce canonical physical type family match on STRICT layers
+            // Enforce canonical physical type family & effective length/precision match on STRICT layers
             String expectedCanonical = mysql8Dialect.mapLogicalTypeToCanonical(de.logicalType(), de.lengthVal(), de.scaleVal());
             String expectedBase = extractBaseType(expectedCanonical);
-            String actualBase = extractBaseType(buildRawMysqlType(col));
+            String rawActualType = buildRawMysqlType(col);
+            String actualBase = extractBaseType(rawActualType);
             if (!expectedBase.equalsIgnoreCase(actualBase)) {
                 throw new DomainException(HttpStatus.BAD_REQUEST,
                         "强约束分层 [" + layer.code() + "] 字段 " + col.colName()
                                 + " 物理类型 [" + actualBase + "] 与数据元标准映射类型 [" + expectedBase + "] 不一致");
             }
 
+            // Parse effective (length, scale) from the FINAL DDL type so embedded parentheses like varchar(1) cannot bypass checks
+            int[] effectiveArgs = parseEffectiveTypeArgs(rawActualType, col.lengthVal(), col.scaleVal());
+            Integer effLen = effectiveArgs[0] >= 0 ? effectiveArgs[0] : null;
+            Integer effScale = effectiveArgs[1] >= 0 ? effectiveArgs[1] : null;
+
+            // Reject contradictory embedded length inside physicalType vs separate lengthVal
+            if (col.physicalType().contains("(") && !"tinyint(1)".equalsIgnoreCase(col.physicalType().trim())
+                    && col.lengthVal() != null && effLen != null && !Objects.equals(effLen, col.lengthVal())) {
+                throw new DomainException(HttpStatus.BAD_REQUEST,
+                        "字段 " + col.colName() + " 的物理类型声明 [" + col.physicalType()
+                                + "] 与长度参数 (" + col.lengthVal() + ") 冲突，请统一参数");
+            }
+
             // DECIMAL precision/scale AND integer-digit capacity check
             if ("decimal".equalsIgnoreCase(expectedBase)) {
                 int deP = de.lengthVal() == null ? 10 : de.lengthVal();
                 int deS = de.scaleVal() == null ? 0 : de.scaleVal();
-                int colP = col.lengthVal() == null ? 10 : col.lengthVal();
-                int colS = col.scaleVal() == null ? 0 : col.scaleVal();
+                int colP = effLen == null ? 10 : effLen;
+                int colS = effScale == null ? 0 : effScale;
                 int deIntDigits = deP - deS;
                 int colIntDigits = colP - colS;
                 if (colP < deP || colS < deS || colIntDigits < deIntDigits) {
@@ -693,33 +844,43 @@ public class ModelingService {
                     throw new DomainException(HttpStatus.BAD_REQUEST,
                             "字段 " + col.colName() + " 放宽了数据元精度，强约束分层必须填写豁免原因");
                 }
-            } else if (de.lengthVal() != null && col.lengthVal() != null) {
-                if (col.lengthVal() < de.lengthVal()) {
+            } else if (de.lengthVal() != null && effLen != null) {
+                if (effLen < de.lengthVal()) {
                     throw new DomainException(HttpStatus.BAD_REQUEST,
                             "强约束分层 [" + layer.code() + "] 禁止将字段 " + col.colName()
-                                    + " 长度缩窄于数据元标准 (" + col.lengthVal() + " < " + de.lengthVal() + ")");
+                                    + " 长度缩窄于数据元标准 (" + effLen + " < " + de.lengthVal() + ")");
                 }
-                if (col.lengthVal() > de.lengthVal()
+                if (effLen > de.lengthVal()
                         && (col.overrideReason() == null || col.overrideReason().isBlank())) {
                     throw new DomainException(HttpStatus.BAD_REQUEST,
-                            "字段 " + col.colName() + " 放宽了数据元长度 (" + de.lengthVal() + " -> " + col.lengthVal() + ")，强约束分层必须填写豁免原因");
+                            "字段 " + col.colName() + " 放宽了数据元长度 (" + de.lengthVal() + " -> " + effLen + ")，强约束分层必须填写豁免原因");
                 }
             }
         }
     }
 
     /**
-     * Modeling-owned entrypoint for applying a safe Data Element upgrade to a model table draft.
-     * Never shrinks an existing widened column length (e.g., 200 -> 150).
+     * Modeling-owned entrypoint for applying a safe Data Element upgrade to ONLY the explicitly approved
+     * columns on a model table draft. Never touches breaking sibling columns and never shrinks widened lengths.
      */
     @Transactional
     public boolean applyStandardUpgradeToDraft(RequestContext ctx, long modelTableId, long dataElementId,
-                                               int newVersionNo, Integer newLengthVal, Integer newScaleVal) {
+                                               Set<String> allowedColNames, int newVersionNo,
+                                               Integer newLengthVal, Integer newScaleVal) {
+        if (allowedColNames == null || allowedColNames.isEmpty()) {
+            return false;
+        }
+        Set<String> normalizedAllowed = new HashSet<>();
+        for (String name : allowedColNames) {
+            if (name != null) normalizedAllowed.add(name.trim().toLowerCase(Locale.ROOT));
+        }
         ModelDraftView draft = getDraft(ctx.tenantId(), modelTableId);
         boolean modified = false;
         List<ModelColumnInput> nextCols = new ArrayList<>();
         for (ModelColumnInput col : draft.columns()) {
-            if (Objects.equals(col.dataElementId(), dataElementId)
+            String colNorm = col.colName() == null ? "" : col.colName().trim().toLowerCase(Locale.ROOT);
+            if (normalizedAllowed.contains(colNorm)
+                    && Objects.equals(col.dataElementId(), dataElementId)
                     && (col.dataElementVersion() == null || col.dataElementVersion() < newVersionNo)) {
                 // Never silently shrink a column that already had a wider override (e.g. 200 vs new 150)
                 Integer safeLen = col.lengthVal();
@@ -730,8 +891,29 @@ public class ModelingService {
                 if (newScaleVal != null && (safeScale == null || newScaleVal > safeScale)) {
                     safeScale = newScaleVal;
                 }
+                String physicalType = col.physicalType();
+                String rawType = buildRawMysqlType(col);
+                String baseType = extractBaseType(rawType);
+                if ("decimal".equals(baseType) || "numeric".equals(baseType)) {
+                    int[] args = parseEffectiveTypeArgs(rawType, col.lengthVal(), col.scaleVal());
+                    int oldPrecision = args[0] < 0 ? 10 : args[0];
+                    int oldScale = Math.max(0, args[1]);
+                    int targetScale = newScaleVal == null ? 0 : newScaleVal;
+                    int targetPrecision = newLengthVal == null ? 10 : newLengthVal;
+                    safeScale = Math.max(oldScale, targetScale);
+                    long precision = (long) Math.max(oldPrecision - oldScale, targetPrecision - targetScale) + safeScale;
+                    if (precision > 65 || safeScale > 30) {
+                        throw new DomainException(HttpStatus.CONFLICT, "字段 " + col.colName()
+                                + " 保留现有整数与小数容量会超出 MySQL DECIMAL 上限，请人工调整");
+                    }
+                    safeLen = (int) precision;
+                    if (physicalType.contains("(") || "numeric".equals(baseType)) {
+                        physicalType = physicalType.replaceFirst("\\([^)]*\\)", "");
+                        physicalType = physicalType.replaceFirst("(?i)^(decimal|numeric)", "$1(" + safeLen + "," + safeScale + ")");
+                    }
+                }
                 nextCols.add(new ModelColumnInput(
-                        col.colOrder(), col.colName(), col.cnName(), col.physicalType(), safeLen, safeScale,
+                        col.colOrder(), col.colName(), col.cnName(), physicalType, safeLen, safeScale,
                         col.unsignedFlag(), col.nullable(), col.isPk(), col.autoIncrement(), col.defaultKind(),
                         col.defaultValue(), col.onUpdateCurrentTs(), col.bizDescription(), col.dbComment(),
                         col.dataElementId(), newVersionNo, col.localClassificationId(), col.overrideReason()
@@ -746,9 +928,29 @@ public class ModelingService {
         }
         saveDraft(ctx, modelTableId, draft.subjectAreaId(), draft.layerId(), draft.tableName(), draft.cnName(),
                 draft.tableType(), draft.bizDescription(), draft.dbComment(), draft.lockVersion(), nextCols);
-        jdbcTemplate.update("UPDATE mdl_table_draft SET draft_source = 'STD_UPGRADE' WHERE tenant_id = ? AND model_table_id = ?",
-                ctx.tenantId(), modelTableId);
+        tableDraftMapper.update(null, Wrappers.<MdlTableDraftEntity>lambdaUpdate()
+                .set(MdlTableDraftEntity::getDraftSource, "STD_UPGRADE")
+                .eq(MdlTableDraftEntity::getTenantId, ctx.tenantId())
+                .eq(MdlTableDraftEntity::getModelTableId, modelTableId));
         return true;
+    }
+
+    private int[] parseEffectiveTypeArgs(String rawMysqlType, Integer fallbackLen, Integer fallbackScale) {
+        String s = rawMysqlType.trim().toLowerCase(Locale.ROOT).replace(" unsigned", "");
+        int open = s.indexOf('(');
+        int close = s.indexOf(')');
+        if (open > 0 && close > open) {
+            String inside = s.substring(open + 1, close).trim();
+            String[] parts = inside.split(",");
+            try {
+                int p = Integer.parseInt(parts[0].trim());
+                int sc = parts.length > 1 ? Integer.parseInt(parts[1].trim()) : -1;
+                return new int[]{p, sc};
+            } catch (NumberFormatException ignored) {
+                // fall through
+            }
+        }
+        return new int[]{fallbackLen != null ? fallbackLen : -1, fallbackScale != null ? fallbackScale : -1};
     }
 
     private String extractBaseType(String typeStr) {
@@ -774,97 +976,95 @@ public class ModelingService {
     }
 
     private void replaceDraftColumns(long tenantId, long modelTableId, List<ModelColumnInput> columns) {
-        jdbcTemplate.update("DELETE FROM mdl_column_draft WHERE tenant_id = ? AND model_table_id = ?", tenantId, modelTableId);
+        columnDraftMapper.delete(Wrappers.<MdlColumnDraftEntity>lambdaQuery()
+                .eq(MdlColumnDraftEntity::getTenantId, tenantId)
+                .eq(MdlColumnDraftEntity::getModelTableId, modelTableId));
         int order = 1;
         for (ModelColumnInput col : columns) {
             int colOrder = col.colOrder() > 0 ? col.colOrder() : order;
             order++;
-            jdbcTemplate.update(conn -> {
-                PreparedStatement ps = conn.prepareStatement("""
-                        INSERT INTO mdl_column_draft
-                          (tenant_id, model_table_id, col_order, col_name, cn_name, physical_type,
-                           length_val, scale_val, unsigned_flag, nullable, is_pk, auto_increment,
-                           default_kind, default_value, on_update_current_ts, biz_description, db_comment,
-                           data_element_id, data_element_version, local_classification_id, override_reason)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        """);
-                ps.setLong(1, tenantId);
-                ps.setLong(2, modelTableId);
-                ps.setInt(3, colOrder);
-                ps.setString(4, col.colName().trim().toLowerCase(Locale.ROOT));
-                ps.setString(5, col.cnName());
-                ps.setString(6, col.physicalType().trim());
-                setNullableInt(ps, 7, col.lengthVal());
-                setNullableInt(ps, 8, col.scaleVal());
-                ps.setBoolean(9, col.unsignedFlag());
-                ps.setBoolean(10, col.isPk() ? false : col.nullable());
-                ps.setBoolean(11, col.isPk());
-                ps.setBoolean(12, col.autoIncrement());
-                ps.setString(13, (col.defaultKind() == null || col.defaultKind().isBlank()) ? "NONE" : col.defaultKind());
-                ps.setString(14, col.defaultValue());
-                ps.setBoolean(15, col.onUpdateCurrentTs());
-                ps.setString(16, col.bizDescription());
-                ps.setString(17, col.dbComment());
-                setNullableLong(ps, 18, col.dataElementId());
-                setNullableInt(ps, 19, col.dataElementVersion());
-                setNullableLong(ps, 20, col.localClassificationId());
-                ps.setString(21, col.overrideReason());
-                return ps;
-            });
+            MdlColumnDraftEntity e = new MdlColumnDraftEntity();
+            e.setTenantId(tenantId);
+            e.setModelTableId(modelTableId);
+            e.setColOrder(colOrder);
+            e.setColName(col.colName().trim().toLowerCase(Locale.ROOT));
+            e.setCnName(col.cnName());
+            e.setPhysicalType(col.physicalType().trim());
+            e.setLengthVal(col.lengthVal());
+            e.setScaleVal(col.scaleVal());
+            e.setUnsignedFlag(col.unsignedFlag());
+            e.setNullable(!col.isPk() && col.nullable());
+            e.setIsPk(col.isPk());
+            e.setAutoIncrement(col.autoIncrement());
+            e.setDefaultKind((col.defaultKind() == null || col.defaultKind().isBlank()) ? "NONE" : col.defaultKind());
+            e.setDefaultValue(col.defaultValue());
+            e.setOnUpdateCurrentTs(col.onUpdateCurrentTs());
+            e.setBizDescription(col.bizDescription());
+            e.setDbComment(col.dbComment());
+            e.setDataElementId(col.dataElementId());
+            e.setDataElementVersion(col.dataElementVersion());
+            e.setLocalClassificationId(col.localClassificationId());
+            e.setOverrideReason(col.overrideReason());
+            columnDraftMapper.insert(e);
         }
     }
 
     private List<ModelColumnInput> loadDraftColumns(long tenantId, long modelTableId) {
-        return jdbcTemplate.query("""
-                SELECT col_order, col_name, cn_name, physical_type, length_val, scale_val, unsigned_flag,
-                       nullable, is_pk, auto_increment, default_kind, default_value, on_update_current_ts,
-                       biz_description, db_comment, data_element_id, data_element_version,
-                       local_classification_id, override_reason
-                FROM mdl_column_draft WHERE tenant_id = ? AND model_table_id = ? ORDER BY col_order ASC
-                """, this::mapCol, tenantId, modelTableId);
+        return columnDraftMapper.selectList(Wrappers.<MdlColumnDraftEntity>lambdaQuery()
+                .eq(MdlColumnDraftEntity::getTenantId, tenantId)
+                .eq(MdlColumnDraftEntity::getModelTableId, modelTableId)
+                .orderByAsc(MdlColumnDraftEntity::getColOrder))
+                .stream()
+                .map(this::toColumnInput)
+                .toList();
     }
 
     private List<ModelColumnInput> loadVersionColumns(long tenantId, long versionId) {
-        return jdbcTemplate.query("""
-                SELECT col_order, col_name, cn_name, physical_type, length_val, scale_val, unsigned_flag,
-                       nullable, is_pk, auto_increment, default_kind, default_value, on_update_current_ts,
-                       biz_description, db_comment, data_element_id, data_element_version,
-                       local_classification_id, override_reason
-                FROM mdl_column_version WHERE tenant_id = ? AND model_table_version_id = ? ORDER BY col_order ASC
-                """, this::mapCol, tenantId, versionId);
+        return columnVersionMapper.selectList(Wrappers.<MdlColumnVersionEntity>lambdaQuery()
+                .eq(MdlColumnVersionEntity::getTenantId, tenantId)
+                .eq(MdlColumnVersionEntity::getModelTableVersionId, versionId)
+                .orderByAsc(MdlColumnVersionEntity::getColOrder))
+                .stream()
+                .map(this::toColumnInput)
+                .toList();
     }
 
-    private ModelColumnInput mapCol(java.sql.ResultSet rs, int r) throws java.sql.SQLException {
+    private ModelColumnInput toColumnInput(MdlColumnDraftEntity e) {
         return new ModelColumnInput(
-                rs.getInt("col_order"), rs.getString("col_name"), rs.getString("cn_name"),
-                rs.getString("physical_type"), rs.getObject("length_val", Integer.class),
-                rs.getObject("scale_val", Integer.class), rs.getBoolean("unsigned_flag"),
-                rs.getBoolean("nullable"), rs.getBoolean("is_pk"), rs.getBoolean("auto_increment"),
-                rs.getString("default_kind"), rs.getString("default_value"), rs.getBoolean("on_update_current_ts"),
-                rs.getString("biz_description"), rs.getString("db_comment"),
-                rs.getObject("data_element_id", Long.class), rs.getObject("data_element_version", Integer.class),
-                rs.getObject("local_classification_id", Long.class), rs.getString("override_reason")
+                e.getColOrder(), e.getColName(), e.getCnName(), e.getPhysicalType(),
+                e.getLengthVal(), e.getScaleVal(), Boolean.TRUE.equals(e.getUnsignedFlag()),
+                Boolean.TRUE.equals(e.getNullable()), Boolean.TRUE.equals(e.getIsPk()),
+                Boolean.TRUE.equals(e.getAutoIncrement()), e.getDefaultKind(), e.getDefaultValue(),
+                Boolean.TRUE.equals(e.getOnUpdateCurrentTs()), e.getBizDescription(), e.getDbComment(),
+                e.getDataElementId(), e.getDataElementVersion(), e.getLocalClassificationId(), e.getOverrideReason()
+        );
+    }
+
+    private ModelColumnInput toColumnInput(MdlColumnVersionEntity e) {
+        return new ModelColumnInput(
+                e.getColOrder(), e.getColName(), e.getCnName(), e.getPhysicalType(),
+                e.getLengthVal(), e.getScaleVal(), Boolean.TRUE.equals(e.getUnsignedFlag()),
+                Boolean.TRUE.equals(e.getNullable()), Boolean.TRUE.equals(e.getIsPk()),
+                Boolean.TRUE.equals(e.getAutoIncrement()), e.getDefaultKind(), e.getDefaultValue(),
+                Boolean.TRUE.equals(e.getOnUpdateCurrentTs()), e.getBizDescription(), e.getDbComment(),
+                e.getDataElementId(), e.getDataElementVersion(), e.getLocalClassificationId(), e.getOverrideReason()
         );
     }
 
     public LayerView getLayer(long tenantId, long layerId) {
-        List<LayerView> list = jdbcTemplate.query("""
-                SELECT id, code, name, enforcement_level, naming_template, require_word_root
-                FROM mdl_layer WHERE tenant_id = ? AND id = ?
-                """, (rs, r) -> new LayerView(
-                rs.getLong("id"), rs.getString("code"), rs.getString("name"),
-                rs.getString("enforcement_level"), rs.getString("naming_template"), rs.getBoolean("require_word_root")
-        ), tenantId, layerId);
-        if (list.isEmpty()) throw new DomainException(HttpStatus.NOT_FOUND, "Layer not found: " + layerId);
-        return list.get(0);
+        MdlLayerEntity e = layerMapper.selectOne(Wrappers.<MdlLayerEntity>lambdaQuery()
+                .eq(MdlLayerEntity::getTenantId, tenantId)
+                .eq(MdlLayerEntity::getId, layerId)
+                .last("LIMIT 1"));
+        if (e == null) throw new DomainException(HttpStatus.NOT_FOUND, "Layer not found: " + layerId);
+        return toLayerView(e);
     }
 
-    private static void setNullableLong(PreparedStatement ps, int idx, Long val) throws java.sql.SQLException {
-        if (val == null) ps.setNull(idx, Types.BIGINT); else ps.setLong(idx, val);
-    }
-
-    private static void setNullableInt(PreparedStatement ps, int idx, Integer val) throws java.sql.SQLException {
-        if (val == null) ps.setNull(idx, Types.INTEGER); else ps.setInt(idx, val);
+    private LayerView toLayerView(MdlLayerEntity e) {
+        return new LayerView(
+                e.getId(), e.getCode(), e.getName(), e.getEnforcementLevel(),
+                e.getNamingTemplate(), Boolean.TRUE.equals(e.getRequireWordRoot())
+        );
     }
 
     private static String safe(String s) {

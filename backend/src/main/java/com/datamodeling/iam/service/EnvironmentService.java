@@ -1,42 +1,66 @@
 package com.datamodeling.iam.service;
 
+import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import com.datamodeling.common.AuditAndOutboxWriter;
 import com.datamodeling.common.GlobalExceptionHandler.DomainException;
 import com.datamodeling.common.RequestContext;
+import com.datamodeling.common.RoleGuard;
 import com.datamodeling.common.SecretCipher;
 import com.datamodeling.engine.mysql.Mysql8JdbcIntrospector;
 import com.datamodeling.engine.mysql.Mysql8JdbcIntrospector.ProbeResult;
 import com.datamodeling.engine.spi.EngineDialect.CaseSensitivityMode;
+import com.datamodeling.iam.mapper.EnvDatasourceMapper;
+import com.datamodeling.iam.mapper.EnvDatasourceMapper.DatasourceSecretRow;
+import com.datamodeling.iam.mapper.EnvDbMappingMapper;
+import com.datamodeling.iam.mapper.EnvEnvironmentMapper;
+import com.datamodeling.iam.mapper.EnvPhysicalInstanceMapper;
+import com.datamodeling.iam.mapper.IamWorkspaceMapper;
+import com.datamodeling.iam.model.entity.EnvDatasourceEntity;
+import com.datamodeling.iam.model.entity.EnvDbMappingEntity;
+import com.datamodeling.iam.model.entity.EnvEnvironmentEntity;
+import com.datamodeling.iam.model.entity.EnvPhysicalInstanceEntity;
+import com.datamodeling.iam.model.entity.IamWorkspaceEntity;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import org.springframework.http.HttpStatus;
-import org.springframework.jdbc.core.JdbcTemplate;
-import org.springframework.jdbc.support.GeneratedKeyHolder;
-import org.springframework.jdbc.support.KeyHolder;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
-import java.sql.PreparedStatement;
-import java.sql.Statement;
 import java.util.List;
 import java.util.Locale;
 
 @Service
 public class EnvironmentService {
 
-    private final JdbcTemplate jdbcTemplate;
+    private final IamWorkspaceMapper workspaceMapper;
+    private final EnvPhysicalInstanceMapper physicalInstanceMapper;
+    private final EnvDatasourceMapper datasourceMapper;
+    private final EnvEnvironmentMapper environmentMapper;
+    private final EnvDbMappingMapper dbMappingMapper;
     private final SecretCipher secretCipher;
     private final Mysql8JdbcIntrospector introspector;
     private final AuditAndOutboxWriter auditWriter;
+    private final ObjectMapper objectMapper;
 
     public EnvironmentService(
-            JdbcTemplate jdbcTemplate,
+            IamWorkspaceMapper workspaceMapper,
+            EnvPhysicalInstanceMapper physicalInstanceMapper,
+            EnvDatasourceMapper datasourceMapper,
+            EnvEnvironmentMapper environmentMapper,
+            EnvDbMappingMapper dbMappingMapper,
             SecretCipher secretCipher,
             Mysql8JdbcIntrospector introspector,
-            AuditAndOutboxWriter auditWriter
+            AuditAndOutboxWriter auditWriter,
+            ObjectMapper objectMapper
     ) {
-        this.jdbcTemplate = jdbcTemplate;
+        this.workspaceMapper = workspaceMapper;
+        this.physicalInstanceMapper = physicalInstanceMapper;
+        this.datasourceMapper = datasourceMapper;
+        this.environmentMapper = environmentMapper;
+        this.dbMappingMapper = dbMappingMapper;
         this.secretCipher = secretCipher;
         this.introspector = introspector;
         this.auditWriter = auditWriter;
+        this.objectMapper = objectMapper;
     }
 
     public record DatasourceView(
@@ -90,43 +114,84 @@ public class EnvironmentService {
             int mappingVersion
     ) {}
 
+    public record ApprovalConfigView(
+            boolean requirePublishApproval,
+            boolean requireApprovalForControlled,
+            boolean requireApprovalForProd,
+            boolean requireStandardApproval
+    ) {}
+
+    public String findWorkspaceApprovalConfig(long tenantId, long workspaceId) {
+        IamWorkspaceEntity ws = workspaceMapper.selectOne(Wrappers.<IamWorkspaceEntity>lambdaQuery()
+                .select(IamWorkspaceEntity::getApprovalConfigJson)
+                .eq(IamWorkspaceEntity::getTenantId, tenantId)
+                .eq(IamWorkspaceEntity::getId, workspaceId)
+                .last("LIMIT 1"));
+        return ws == null ? null : ws.getApprovalConfigJson();
+    }
+
+    public ApprovalConfigView getApprovalConfig(long tenantId, long workspaceId) {
+        String raw = findWorkspaceApprovalConfig(tenantId, workspaceId);
+        if (raw == null || raw.isBlank()) {
+            return new ApprovalConfigView(false, false, false, false);
+        }
+        try {
+            var node = objectMapper.readTree(raw);
+            return new ApprovalConfigView(
+                    node.path("requirePublishApproval").asBoolean(false),
+                    node.path("requireApprovalForControlled").asBoolean(false),
+                    node.path("requireApprovalForProd").asBoolean(false),
+                    node.path("requireStandardApproval").asBoolean(false)
+            );
+        } catch (Exception e) {
+            // Fail closed on malformed JSON
+            return new ApprovalConfigView(true, true, true, true);
+        }
+    }
+
+    @Transactional
+    public ApprovalConfigView updateApprovalConfig(RequestContext ctx, long workspaceId, ApprovalConfigView config) {
+        ApprovalConfigView before = getApprovalConfig(ctx.tenantId(), workspaceId);
+        String json;
+        try {
+            json = objectMapper.writeValueAsString(config);
+        } catch (Exception e) {
+            throw new IllegalStateException("Failed to serialize approval config", e);
+        }
+        int updated = workspaceMapper.update(null, Wrappers.<IamWorkspaceEntity>lambdaUpdate()
+                .set(IamWorkspaceEntity::getApprovalConfigJson, json)
+                .set(IamWorkspaceEntity::getUpdatedBy, ctx.actorId())
+                .eq(IamWorkspaceEntity::getTenantId, ctx.tenantId())
+                .eq(IamWorkspaceEntity::getId, workspaceId));
+        if (updated == 0) {
+            throw new DomainException(HttpStatus.NOT_FOUND, "工作空间不存在: " + workspaceId);
+        }
+        auditWriter.recordAudit(ctx.tenantId(), workspaceId, ctx.actorId(), "UPDATE_APPROVAL_CONFIG",
+                "WORKSPACE", String.valueOf(workspaceId), before, config, null);
+        return getApprovalConfig(ctx.tenantId(), workspaceId);
+    }
+
     public List<EnvironmentView> listEnvironments(long tenantId, long workspaceId) {
-        return jdbcTemplate.query("""
-                SELECT id, workspace_id, env_code, env_name, sort_order, control_mode, high_risk_policy, description
-                FROM env_environment
-                WHERE tenant_id = ? AND workspace_id = ?
-                ORDER BY sort_order ASC, id ASC
-                """, (rs, r) -> new EnvironmentView(
-                rs.getLong("id"),
-                rs.getLong("workspace_id"),
-                rs.getString("env_code"),
-                rs.getString("env_name"),
-                rs.getInt("sort_order"),
-                rs.getString("control_mode"),
-                rs.getString("high_risk_policy"),
-                rs.getString("description")
-        ), tenantId, workspaceId);
+        return environmentMapper.selectList(Wrappers.<EnvEnvironmentEntity>lambdaQuery()
+                .eq(EnvEnvironmentEntity::getTenantId, tenantId)
+                .eq(EnvEnvironmentEntity::getWorkspaceId, workspaceId)
+                .orderByAsc(EnvEnvironmentEntity::getSortOrder)
+                .orderByAsc(EnvEnvironmentEntity::getId))
+                .stream()
+                .map(this::toEnvironmentView)
+                .toList();
     }
 
     public EnvironmentView getEnvironment(long tenantId, long environmentId) {
-        List<EnvironmentView> list = jdbcTemplate.query("""
-                SELECT id, workspace_id, env_code, env_name, sort_order, control_mode, high_risk_policy, description
-                FROM env_environment
-                WHERE tenant_id = ? AND id = ?
-                """, (rs, r) -> new EnvironmentView(
-                rs.getLong("id"),
-                rs.getLong("workspace_id"),
-                rs.getString("env_code"),
-                rs.getString("env_name"),
-                rs.getInt("sort_order"),
-                rs.getString("control_mode"),
-                rs.getString("high_risk_policy"),
-                rs.getString("description")
-        ), tenantId, environmentId);
-        if (list.isEmpty()) {
-            throw new DomainException(HttpStatus.NOT_FOUND, "逻辑环境不存在: " + environmentId);
+        EnvEnvironmentEntity e = environmentMapper.selectOne(Wrappers.<EnvEnvironmentEntity>lambdaQuery()
+                .eq(EnvEnvironmentEntity::getTenantId, tenantId)
+                .eq(EnvEnvironmentEntity::getWorkspaceId, RoleGuard.DEFAULT_WORKSPACE_ID)
+                .eq(EnvEnvironmentEntity::getId, environmentId)
+                .last("LIMIT 1"));
+        if (e == null) {
+            throw new DomainException(HttpStatus.NOT_FOUND, "逻辑环境不存在或不属于当前工作空间: " + environmentId);
         }
-        return list.get(0);
+        return toEnvironmentView(e);
     }
 
     @Transactional
@@ -140,34 +205,27 @@ public class EnvironmentService {
         String highRiskPolicy = deriveHighRiskPolicy(normMode);
         String displayName = (envName == null || envName.isBlank()) ? normCode : envName.trim();
 
-        Integer dup = jdbcTemplate.queryForObject(
-                "SELECT COUNT(*) FROM env_environment WHERE workspace_id = ? AND env_code = ?",
-                Integer.class, workspaceId, normCode);
-        if (dup != null && dup > 0) {
+        Long dup = environmentMapper.selectCount(Wrappers.<EnvEnvironmentEntity>lambdaQuery()
+                .eq(EnvEnvironmentEntity::getWorkspaceId, workspaceId)
+                .eq(EnvEnvironmentEntity::getEnvCode, normCode));
+        if (dup != null && dup > 0L) {
             throw new DomainException(HttpStatus.CONFLICT, "环境编码 [" + normCode + "] 已存在");
         }
 
-        KeyHolder kh = new GeneratedKeyHolder();
-        jdbcTemplate.update(conn -> {
-            PreparedStatement ps = conn.prepareStatement("""
-                    INSERT INTO env_environment
-                      (tenant_id, workspace_id, env_code, env_name, sort_order, control_mode, high_risk_policy, description, created_by, updated_by)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """, Statement.RETURN_GENERATED_KEYS);
-            ps.setLong(1, ctx.tenantId());
-            ps.setLong(2, workspaceId);
-            ps.setString(3, normCode);
-            ps.setString(4, displayName);
-            ps.setInt(5, sortOrder);
-            ps.setString(6, normMode);
-            ps.setString(7, highRiskPolicy);
-            ps.setString(8, description == null ? null : description.trim());
-            ps.setString(9, ctx.actorId());
-            ps.setString(10, ctx.actorId());
-            return ps;
-        }, kh);
+        EnvEnvironmentEntity entity = new EnvEnvironmentEntity();
+        entity.setTenantId(ctx.tenantId());
+        entity.setWorkspaceId(workspaceId);
+        entity.setEnvCode(normCode);
+        entity.setEnvName(displayName);
+        entity.setSortOrder(sortOrder);
+        entity.setControlMode(normMode);
+        entity.setHighRiskPolicy(highRiskPolicy);
+        entity.setDescription(description == null ? null : description.trim());
+        entity.setCreatedBy(ctx.actorId());
+        entity.setUpdatedBy(ctx.actorId());
+        environmentMapper.insert(entity);
 
-        long envId = kh.getKey().longValue();
+        long envId = entity.getId();
         auditWriter.recordAudit(ctx.tenantId(), workspaceId, ctx.actorId(), "CREATE_ENVIRONMENT",
                 "ENVIRONMENT", String.valueOf(envId), null, normCode + " (" + normMode + ")", null);
         return getEnvironment(ctx.tenantId(), envId);
@@ -177,16 +235,26 @@ public class EnvironmentService {
     public EnvironmentView updateEnvironment(RequestContext ctx, long workspaceId, long envId, String envName,
                                              int sortOrder, String controlMode, String description) {
         EnvironmentView before = getEnvironment(ctx.tenantId(), envId);
+        if (before.workspaceId() != workspaceId) {
+            throw new DomainException(HttpStatus.NOT_FOUND, "逻辑环境不属于当前工作空间: " + envId);
+        }
         String normMode = normalizeControlMode(controlMode);
         String highRiskPolicy = deriveHighRiskPolicy(normMode);
         String displayName = (envName == null || envName.isBlank()) ? before.envCode() : envName.trim();
 
-        jdbcTemplate.update("""
-                UPDATE env_environment
-                SET env_name = ?, sort_order = ?, control_mode = ?, high_risk_policy = ?, description = ?, updated_by = ?
-                WHERE tenant_id = ? AND id = ?
-                """, displayName, sortOrder, normMode, highRiskPolicy,
-                description == null ? null : description.trim(), ctx.actorId(), ctx.tenantId(), envId);
+        int updated = environmentMapper.update(null, Wrappers.<EnvEnvironmentEntity>lambdaUpdate()
+                .set(EnvEnvironmentEntity::getEnvName, displayName)
+                .set(EnvEnvironmentEntity::getSortOrder, sortOrder)
+                .set(EnvEnvironmentEntity::getControlMode, normMode)
+                .set(EnvEnvironmentEntity::getHighRiskPolicy, highRiskPolicy)
+                .set(EnvEnvironmentEntity::getDescription, description == null ? null : description.trim())
+                .set(EnvEnvironmentEntity::getUpdatedBy, ctx.actorId())
+                .eq(EnvEnvironmentEntity::getTenantId, ctx.tenantId())
+                .eq(EnvEnvironmentEntity::getWorkspaceId, workspaceId)
+                .eq(EnvEnvironmentEntity::getId, envId));
+        if (updated == 0) {
+            throw new DomainException(HttpStatus.NOT_FOUND, "逻辑环境不存在或不属于当前工作空间: " + envId);
+        }
 
         auditWriter.recordAudit(ctx.tenantId(), workspaceId, ctx.actorId(), "UPDATE_ENVIRONMENT",
                 "ENVIRONMENT", String.valueOf(envId), before.controlMode(), normMode, null);
@@ -207,25 +275,12 @@ public class EnvironmentService {
     }
 
     public List<DatasourceView> listDatasources(long tenantId, long workspaceId) {
-        return jdbcTemplate.query("""
-                SELECT d.id, d.workspace_id, d.physical_instance_id, p.engine_type, p.instance_key,
-                       p.case_sensitivity_mode, d.name, d.host, d.port, d.username
-                FROM env_datasource d
-                JOIN env_physical_instance p ON p.id = d.physical_instance_id
-                WHERE d.tenant_id = ? AND d.workspace_id = ?
-                ORDER BY d.id DESC
-                """, (rs, r) -> new DatasourceView(
-                rs.getLong("id"),
-                rs.getLong("workspace_id"),
-                rs.getLong("physical_instance_id"),
-                rs.getString("engine_type"),
-                rs.getString("instance_key"),
-                rs.getString("case_sensitivity_mode"),
-                rs.getString("name"),
-                rs.getString("host"),
-                rs.getInt("port"),
-                rs.getString("username")
-        ), tenantId, workspaceId);
+        return datasourceMapper.listDatasourceViews(tenantId, workspaceId).stream()
+                .map(r -> new DatasourceView(
+                        r.getId(), r.getWorkspaceId(), r.getPhysicalInstanceId(), r.getEngineType(),
+                        r.getInstanceKey(), r.getCaseSensitivityMode(), r.getName(),
+                        r.getHost(), r.getPort(), r.getUsername()))
+                .toList();
     }
 
     public ProbeResult testMysqlConnection(String host, int port, String username, String password) {
@@ -244,28 +299,21 @@ public class EnvironmentService {
         Long instanceId = findOrCreatePhysicalInstance(ctx, "MYSQL", instanceKey, normHost + ":" + port, caseMode);
 
         String encrypted = secretCipher.encrypt(password == null ? "" : password);
-        KeyHolder kh = new GeneratedKeyHolder();
-        jdbcTemplate.update(conn -> {
-            PreparedStatement ps = conn.prepareStatement("""
-                    INSERT INTO env_datasource
-                      (tenant_id, workspace_id, physical_instance_id, name, host, port, username, encrypted_secret, key_version, created_by, updated_by)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """, Statement.RETURN_GENERATED_KEYS);
-            ps.setLong(1, ctx.tenantId());
-            ps.setLong(2, workspaceId);
-            ps.setLong(3, instanceId);
-            ps.setString(4, name.trim());
-            ps.setString(5, normHost);
-            ps.setInt(6, port);
-            ps.setString(7, username.trim());
-            ps.setString(8, encrypted);
-            ps.setString(9, secretCipher.keyVersion());
-            ps.setString(10, ctx.actorId());
-            ps.setString(11, ctx.actorId());
-            return ps;
-        }, kh);
+        EnvDatasourceEntity entity = new EnvDatasourceEntity();
+        entity.setTenantId(ctx.tenantId());
+        entity.setWorkspaceId(workspaceId);
+        entity.setPhysicalInstanceId(instanceId);
+        entity.setName(name.trim());
+        entity.setHost(normHost);
+        entity.setPort(port);
+        entity.setUsername(username.trim());
+        entity.setEncryptedSecret(encrypted);
+        entity.setKeyVersion(secretCipher.keyVersion());
+        entity.setCreatedBy(ctx.actorId());
+        entity.setUpdatedBy(ctx.actorId());
+        datasourceMapper.insert(entity);
 
-        long dsId = kh.getKey().longValue();
+        long dsId = entity.getId();
         auditWriter.recordAudit(ctx.tenantId(), workspaceId, ctx.actorId(), "CREATE_DATASOURCE",
                 "DATASOURCE", String.valueOf(dsId), null, name.trim() + " (" + instanceKey + ")", null);
         return listDatasources(ctx.tenantId(), workspaceId).stream()
@@ -273,71 +321,88 @@ public class EnvironmentService {
     }
 
     public DatasourceWithSecret loadDatasourceSecret(long tenantId, long datasourceId) {
-        List<DatasourceWithSecret> list = jdbcTemplate.query("""
-                SELECT d.id, d.physical_instance_id, p.engine_type, p.case_sensitivity_mode,
-                       d.host, d.port, d.username, d.encrypted_secret
-                FROM env_datasource d
-                JOIN env_physical_instance p ON p.id = d.physical_instance_id
-                WHERE d.tenant_id = ? AND d.id = ?
-                """, (rs, r) -> new DatasourceWithSecret(
-                rs.getLong("id"),
-                rs.getLong("physical_instance_id"),
-                rs.getString("engine_type"),
-                CaseSensitivityMode.valueOf(rs.getString("case_sensitivity_mode")),
-                rs.getString("host"),
-                rs.getInt("port"),
-                rs.getString("username"),
-                secretCipher.decrypt(rs.getString("encrypted_secret"))
-        ), tenantId, datasourceId);
-        if (list.isEmpty()) {
-            throw new DomainException(HttpStatus.NOT_FOUND, "Datasource not found: " + datasourceId);
+        return loadDatasourceSecret(tenantId, RoleGuard.DEFAULT_WORKSPACE_ID, datasourceId);
+    }
+
+    public DatasourceWithSecret loadDatasourceSecret(long tenantId, long workspaceId, long datasourceId) {
+        DatasourceSecretRow row = datasourceMapper.selectDatasourceSecret(tenantId, workspaceId, datasourceId);
+        if (row == null) {
+            throw new DomainException(HttpStatus.NOT_FOUND, "数据源不存在或不属于当前工作空间: " + datasourceId);
         }
-        return list.get(0);
+        return new DatasourceWithSecret(
+                row.getId(),
+                row.getPhysicalInstanceId(),
+                row.getEngineType(),
+                CaseSensitivityMode.valueOf(row.getCaseSensitivityMode()),
+                row.getHost(),
+                row.getPort(),
+                row.getUsername(),
+                secretCipher.decrypt(row.getEncryptedSecret())
+        );
+    }
+
+    /**
+     * Locks the env_db_mapping row (FOR UPDATE) inside the caller's transaction and verifies
+     * that mapping_version matches expectedMappingVersion, preventing concurrent mapping drift.
+     */
+    public boolean lockAndVerifyMappingVersion(
+            long tenantId, long environmentId, String engineType, String logicalDbName, int expectedMappingVersion
+    ) {
+        Integer currentVer = dbMappingMapper.selectMappingVersionForUpdate(
+                tenantId, environmentId, engineType, logicalDbName);
+        return currentVer != null && currentVer == expectedMappingVersion;
     }
 
     public List<DbMappingView> listDbMappings(long tenantId, long workspaceId) {
-        return jdbcTemplate.query("""
-                SELECT m.id, m.environment_id, e.env_code, m.engine_type, m.logical_db_name,
-                       m.datasource_id, d.name AS datasource_name, m.physical_schema, m.mapping_version
-                FROM env_db_mapping m
-                JOIN env_environment e ON e.id = m.environment_id
-                JOIN env_datasource d ON d.id = m.datasource_id
-                WHERE m.tenant_id = ? AND m.workspace_id = ?
-                ORDER BY e.sort_order ASC, m.logical_db_name ASC
-                """, (rs, r) -> new DbMappingView(
-                rs.getLong("id"),
-                rs.getLong("environment_id"),
-                rs.getString("env_code"),
-                rs.getString("engine_type"),
-                rs.getString("logical_db_name"),
-                rs.getLong("datasource_id"),
-                rs.getString("datasource_name"),
-                rs.getString("physical_schema"),
-                rs.getInt("mapping_version")
-        ), tenantId, workspaceId);
+        return dbMappingMapper.listDbMappingViews(tenantId, workspaceId).stream()
+                .map(r -> new DbMappingView(
+                        r.getId(), r.getEnvironmentId(), r.getEnvCode(), r.getEngineType(),
+                        r.getLogicalDbName(), r.getDatasourceId(), r.getDatasourceName(),
+                        r.getPhysicalSchema(), r.getMappingVersion()))
+                .toList();
     }
 
     @Transactional
     public DbMappingView upsertDbMapping(RequestContext ctx, long workspaceId, long environmentId,
                                          String engineType, String logicalDbName, long datasourceId, String physicalSchema) {
-        List<Long> existing = jdbcTemplate.queryForList("""
-                SELECT id FROM env_db_mapping
-                WHERE tenant_id = ? AND environment_id = ? AND engine_type = ? AND logical_db_name = ?
-                """, Long.class, ctx.tenantId(), environmentId, engineType, logicalDbName.trim());
+        Long envOk = environmentMapper.selectCount(Wrappers.<EnvEnvironmentEntity>lambdaQuery()
+                .eq(EnvEnvironmentEntity::getTenantId, ctx.tenantId())
+                .eq(EnvEnvironmentEntity::getWorkspaceId, workspaceId)
+                .eq(EnvEnvironmentEntity::getId, environmentId));
+        if (envOk == null || envOk == 0L) {
+            throw new DomainException(HttpStatus.NOT_FOUND, "逻辑环境不存在或不属于当前工作空间: " + environmentId);
+        }
+        Long dsOk = datasourceMapper.selectCount(Wrappers.<EnvDatasourceEntity>lambdaQuery()
+                .eq(EnvDatasourceEntity::getTenantId, ctx.tenantId())
+                .eq(EnvDatasourceEntity::getWorkspaceId, workspaceId)
+                .eq(EnvDatasourceEntity::getId, datasourceId));
+        if (dsOk == null || dsOk == 0L) {
+            throw new DomainException(HttpStatus.NOT_FOUND, "数据源不存在或不属于当前工作空间: " + datasourceId);
+        }
 
-        if (existing.isEmpty()) {
-            jdbcTemplate.update("""
-                    INSERT INTO env_db_mapping
-                      (tenant_id, workspace_id, environment_id, engine_type, logical_db_name, datasource_id, physical_schema, mapping_version, created_by, updated_by)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
-                    """, ctx.tenantId(), workspaceId, environmentId, engineType, logicalDbName.trim(),
-                    datasourceId, physicalSchema.trim(), ctx.actorId(), ctx.actorId());
+        EnvDbMappingEntity existing = dbMappingMapper.selectOne(Wrappers.<EnvDbMappingEntity>lambdaQuery()
+                .select(EnvDbMappingEntity::getId)
+                .eq(EnvDbMappingEntity::getTenantId, ctx.tenantId())
+                .eq(EnvDbMappingEntity::getEnvironmentId, environmentId)
+                .eq(EnvDbMappingEntity::getEngineType, engineType)
+                .eq(EnvDbMappingEntity::getLogicalDbName, logicalDbName.trim())
+                .last("LIMIT 1"));
+
+        if (existing == null) {
+            EnvDbMappingEntity entity = new EnvDbMappingEntity();
+            entity.setTenantId(ctx.tenantId());
+            entity.setWorkspaceId(workspaceId);
+            entity.setEnvironmentId(environmentId);
+            entity.setEngineType(engineType);
+            entity.setLogicalDbName(logicalDbName.trim());
+            entity.setDatasourceId(datasourceId);
+            entity.setPhysicalSchema(physicalSchema.trim());
+            entity.setMappingVersion(1);
+            entity.setCreatedBy(ctx.actorId());
+            entity.setUpdatedBy(ctx.actorId());
+            dbMappingMapper.insert(entity);
         } else {
-            jdbcTemplate.update("""
-                    UPDATE env_db_mapping
-                    SET datasource_id = ?, physical_schema = ?, mapping_version = mapping_version + 1, updated_by = ?
-                    WHERE id = ?
-                    """, datasourceId, physicalSchema.trim(), ctx.actorId(), existing.get(0));
+            dbMappingMapper.updateAndIncrementVersion(existing.getId(), datasourceId, physicalSchema.trim(), ctx.actorId());
         }
         return listDbMappings(ctx.tenantId(), workspaceId).stream()
                 .filter(m -> m.environmentId() == environmentId && m.logicalDbName().equals(logicalDbName.trim()))
@@ -346,29 +411,37 @@ public class EnvironmentService {
 
     private Long findOrCreatePhysicalInstance(RequestContext ctx, String engineType, String instanceKey,
                                               String displayName, String caseMode) {
-        List<Long> ids = jdbcTemplate.queryForList("""
-                SELECT id FROM env_physical_instance
-                WHERE tenant_id = ? AND engine_type = ? AND instance_key = ?
-                """, Long.class, ctx.tenantId(), engineType, instanceKey);
-        if (!ids.isEmpty()) {
-            return ids.get(0);
+        EnvPhysicalInstanceEntity existing = physicalInstanceMapper.selectOne(Wrappers.<EnvPhysicalInstanceEntity>lambdaQuery()
+                .select(EnvPhysicalInstanceEntity::getId)
+                .eq(EnvPhysicalInstanceEntity::getTenantId, ctx.tenantId())
+                .eq(EnvPhysicalInstanceEntity::getEngineType, engineType)
+                .eq(EnvPhysicalInstanceEntity::getInstanceKey, instanceKey)
+                .last("LIMIT 1"));
+        if (existing != null) {
+            return existing.getId();
         }
-        KeyHolder kh = new GeneratedKeyHolder();
-        jdbcTemplate.update(conn -> {
-            PreparedStatement ps = conn.prepareStatement("""
-                    INSERT INTO env_physical_instance
-                      (tenant_id, engine_type, instance_key, display_name, case_sensitivity_mode, created_by, updated_by)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
-                    """, Statement.RETURN_GENERATED_KEYS);
-            ps.setLong(1, ctx.tenantId());
-            ps.setString(2, engineType);
-            ps.setString(3, instanceKey);
-            ps.setString(4, displayName);
-            ps.setString(5, caseMode);
-            ps.setString(6, ctx.actorId());
-            ps.setString(7, ctx.actorId());
-            return ps;
-        }, kh);
-        return kh.getKey().longValue();
+        EnvPhysicalInstanceEntity entity = new EnvPhysicalInstanceEntity();
+        entity.setTenantId(ctx.tenantId());
+        entity.setEngineType(engineType);
+        entity.setInstanceKey(instanceKey);
+        entity.setDisplayName(displayName);
+        entity.setCaseSensitivityMode(caseMode);
+        entity.setCreatedBy(ctx.actorId());
+        entity.setUpdatedBy(ctx.actorId());
+        physicalInstanceMapper.insert(entity);
+        return entity.getId();
+    }
+
+    private EnvironmentView toEnvironmentView(EnvEnvironmentEntity e) {
+        return new EnvironmentView(
+                e.getId(),
+                e.getWorkspaceId(),
+                e.getEnvCode(),
+                e.getEnvName(),
+                e.getSortOrder() == null ? 0 : e.getSortOrder(),
+                e.getControlMode(),
+                e.getHighRiskPolicy(),
+                e.getDescription()
+        );
     }
 }

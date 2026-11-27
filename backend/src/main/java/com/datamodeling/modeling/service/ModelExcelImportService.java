@@ -15,6 +15,8 @@ import org.apache.poi.ss.usermodel.*;
 import org.apache.poi.xssf.usermodel.XSSFWorkbook;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -37,10 +39,16 @@ public class ModelExcelImportService {
 
     private final ModelingService modelingService;
     private final DataElementService dataElementService;
+    private final TransactionTemplate importTransaction;
 
-    public ModelExcelImportService(ModelingService modelingService, DataElementService dataElementService) {
+    public ModelExcelImportService(
+            ModelingService modelingService,
+            DataElementService dataElementService,
+            PlatformTransactionManager transactionManager
+    ) {
         this.modelingService = modelingService;
         this.dataElementService = dataElementService;
+        this.importTransaction = new TransactionTemplate(transactionManager);
     }
 
     // ==================== Template Generation ====================
@@ -561,10 +569,11 @@ public class ModelExcelImportService {
                     continue;
                 }
                 try {
-                    Optional<Long> existingId = modelingService.findTableId(
-                            ctx.tenantId(), workspaceId, "MYSQL", spec.logicalDbName, spec.tableName);
-                    if (existingId.isPresent()) {
-                        if (overwrite) {
+                    String outcome = importTransaction.execute(status -> {
+                        Optional<Long> existingId = modelingService.findTableId(
+                                ctx.tenantId(), workspaceId, "MYSQL", spec.logicalDbName, spec.tableName);
+                        if (existingId.isPresent()) {
+                            if (!overwrite) return "SKIPPED";
                             ModelDraftView cur = modelingService.getDraft(ctx.tenantId(), existingId.get());
                             modelingService.saveDraft(ctx, existingId.get(), spec.subjectAreaId, spec.layerId,
                                     spec.tableName, spec.cnName, spec.tableType, spec.bizDescription, spec.dbComment,
@@ -572,11 +581,8 @@ public class ModelExcelImportService {
                             if (autoPublish && modelingService.hasUnpublishedChanges(ctx.tenantId(), existingId.get())) {
                                 modelingService.publishVersion(ctx, existingId.get());
                             }
-                            updated++;
-                        } else {
-                            skipped++;
+                            return "UPDATED";
                         }
-                    } else {
                         ModelDraftView createdDraft = modelingService.createModelTable(
                                 ctx, workspaceId, spec.subjectAreaId, spec.layerId, spec.logicalDbName,
                                 spec.tableName, spec.cnName, spec.tableType, spec.bizDescription, spec.dbComment,
@@ -584,8 +590,11 @@ public class ModelExcelImportService {
                         if (autoPublish) {
                             modelingService.publishVersion(ctx, createdDraft.modelTableId());
                         }
-                        created++;
-                    }
+                        return "CREATED";
+                    });
+                    if ("CREATED".equals(outcome)) created++;
+                    else if ("UPDATED".equals(outcome)) updated++;
+                    else skipped++;
                 } catch (Exception ex) {
                     errors.add(new ExcelImportError(spec.rowNo, spec.tableName,
                             ex.getMessage() != null ? ex.getMessage() : "保存模型失败"));

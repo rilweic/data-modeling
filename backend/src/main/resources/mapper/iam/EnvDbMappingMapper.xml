@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.datamodeling.iam.mapper.EnvDbMappingMapper">
+
+    <select id="listDbMappingViews"
+            resultType="com.datamodeling.iam.mapper.EnvDbMappingMapper$DbMappingJoinRow">
+        SELECT m.id, m.environment_id, e.env_code, m.engine_type, m.logical_db_name,
+               m.datasource_id, d.name AS datasource_name, m.physical_schema, m.mapping_version
+        FROM env_db_mapping m
+        JOIN env_environment e ON e.id = m.environment_id
+        JOIN env_datasource d ON d.id = m.datasource_id
+        WHERE m.tenant_id = #{tenantId} AND m.workspace_id = #{workspaceId}
+        ORDER BY e.sort_order ASC, m.logical_db_name ASC
+    </select>
+
+    <update id="updateAndIncrementVersion">
+        UPDATE env_db_mapping
+        SET datasource_id = #{datasourceId},
+            physical_schema = #{physicalSchema},
+            mapping_version = mapping_version + 1,
+            updated_by = #{updatedBy}
+        WHERE id = #{id}
+    </update>
+
+    <select id="selectMappingVersionForUpdate" resultType="java.lang.Integer">
+        SELECT mapping_version
+        FROM env_db_mapping
+        WHERE tenant_id = #{tenantId}
+          AND environment_id = #{environmentId}
+          AND engine_type = #{engineType}
+          AND logical_db_name = #{logicalDbName}
+        FOR UPDATE
+    </select>
+
+</mapper>

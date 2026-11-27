@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.datamodeling.modeling.mapper.MdlColumnDraftMapper">
+
+    <select id="listDraftColumnsByDataElement"
+            resultType="com.datamodeling.modeling.mapper.MdlColumnDraftMapper$DataElementColumnUsageRow">
+        SELECT c.model_table_id, t.table_name, c.col_name, c.data_element_version, c.local_classification_id
+        FROM mdl_column_draft c
+        JOIN mdl_table t ON t.id = c.model_table_id
+        WHERE c.tenant_id = #{tenantId}
+          AND c.data_element_id = #{dataElementId}
+        ORDER BY t.table_name ASC, c.col_name ASC
+    </select>
+
+</mapper>

@@ -19,10 +19,25 @@ spring:
     baseline-on-migrate: true
 
 datamodeling:
+  bootstrap:
+    # Controlled channel for initial 'admin' account password when iam_user has no admin yet.
+    # Never logged; inject via DM_INIT_ADMIN_PASSWORD or secret manager on fresh deployments.
+    admin-password: ${DM_INIT_ADMIN_PASSWORD:}
   crypto:
-    # 32-byte Base64 master key for AES-256-GCM envelope encryption (override in prod via KMS/env)
-    master-key-base64: ${DM_MASTER_KEY_BASE64:MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=}
+    # 32-byte Base64 master key for AES-256-GCM envelope encryption (MUST inject via DM_MASTER_KEY_BASE64 in prod)
+    master-key-base64: ${DM_MASTER_KEY_BASE64:}
+    previous-master-key-base64: ${DM_PREVIOUS_MASTER_KEY_BASE64:}
+    allow-dev-fallback-key: ${DM_ALLOW_DEV_FALLBACK_KEY:false}
     key-version: ${DM_KEY_VERSION:v1}
   mysql-dialect:
     large-table-rows-threshold: 1000000
     large-table-bytes-threshold: 1073741824
+
+mybatis-plus:
+  mapper-locations: classpath*:/mapper/**/*.xml
+  configuration:
+    map-underscore-to-camel-case: true
+  global-config:
+    banner: false
+    db-config:
+      id-type: auto

@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.datamodeling.publish.mapper.PubPublishStatementMapper">
+
+    <select id="countLegacyIndexDrops" resultType="int">
+        SELECT COUNT(*)
+        FROM pub_publish_statement
+        WHERE tenant_id = #{tenantId}
+          AND publish_plan_id = #{planId}
+          AND UPPER(ddl_sql) REGEXP 'DROP[[:space:]]+INDEX'
+    </select>
+
+    <update id="markStatementRunning">
+        UPDATE pub_publish_statement
+        SET status = 'RUNNING',
+            executed_at = CURRENT_TIMESTAMP(3)
+        WHERE id = #{stmtId}
+    </update>
+
+</mapper>

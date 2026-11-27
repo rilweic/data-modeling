@@ -4,7 +4,7 @@ import { useAuthStore } from '../stores/auth'
 export const ROLE_LABELS: Record<string, string> = {
   TENANT_ADMIN: '租户管理员',
   STANDARD_ADMIN: '标准管理员',
-  WORKSPACE_ADMIN: '架构师 / 空间管理员',
+  WORKSPACE_ADMIN: '架构师 / 工作空间管理员',
   DW_DEVELOPER: '数仓开发',
   VIEWER: '只读访客',
 }

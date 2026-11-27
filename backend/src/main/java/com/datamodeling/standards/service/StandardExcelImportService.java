@@ -2,6 +2,8 @@ package com.datamodeling.standards.service;
 
 import com.datamodeling.common.GlobalExceptionHandler.DomainException;
 import com.datamodeling.common.RequestContext;
+import com.datamodeling.modeling.service.SubjectAreaQueryService;
+import com.datamodeling.modeling.service.SubjectAreaQueryService.SubjectAreaRef;
 import com.datamodeling.standards.domain.StandardModels.Classification;
 import com.datamodeling.standards.domain.StandardModels.CodeSetDraftView;
 import com.datamodeling.standards.domain.StandardModels.CodeSetItemInput;
@@ -15,8 +17,9 @@ import com.datamodeling.standards.service.DataElementService.DataElementDraftCom
 import org.apache.poi.ss.usermodel.*;
 import org.apache.poi.xssf.usermodel.XSSFWorkbook;
 import org.springframework.http.HttpStatus;
-import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -42,18 +45,21 @@ public class StandardExcelImportService {
     private final WordRootAndClassificationService wordRootService;
     private final DataElementService dataElementService;
     private final CodeSetService codeSetService;
-    private final JdbcTemplate jdbcTemplate;
+    private final SubjectAreaQueryService subjectAreaQueryService;
+    private final TransactionTemplate importTransaction;
 
     public StandardExcelImportService(
             WordRootAndClassificationService wordRootService,
             DataElementService dataElementService,
             CodeSetService codeSetService,
-            JdbcTemplate jdbcTemplate
+            SubjectAreaQueryService subjectAreaQueryService,
+            PlatformTransactionManager transactionManager
     ) {
         this.wordRootService = wordRootService;
         this.dataElementService = dataElementService;
         this.codeSetService = codeSetService;
-        this.jdbcTemplate = jdbcTemplate;
+        this.subjectAreaQueryService = subjectAreaQueryService;
+        this.importTransaction = new TransactionTemplate(transactionManager);
     }
 
     // ==================== Templates ====================
@@ -635,25 +641,22 @@ public class StandardExcelImportService {
                 );
 
                 try {
-                    Optional<Long> existingId = dataElementService.findIdByCode(ctx.tenantId(), code);
-                    if (existingId.isPresent()) {
-                        if (overwrite) {
+                    String outcome = importTransaction.execute(status -> {
+                        Optional<Long> existingId = dataElementService.findIdByCode(ctx.tenantId(), code);
+                        if (existingId.isPresent()) {
+                            if (!overwrite) return "SKIPPED";
                             DataElementDraftView current = dataElementService.getDraft(ctx.tenantId(), existingId.get());
                             dataElementService.saveDraft(ctx, existingId.get(), cmd, current.lockVersion());
-                            if (autoPublish) {
-                                dataElementService.publish(ctx, existingId.get());
-                            }
-                            updated++;
-                        } else {
-                            skipped++;
+                            if (autoPublish) dataElementService.publish(ctx, existingId.get());
+                            return "UPDATED";
                         }
-                    } else {
-                        DataElementDraftView createdDraft = dataElementService.createDataElement(ctx, code, cmd);
-                        if (autoPublish) {
-                            dataElementService.publish(ctx, createdDraft.dataElementId());
-                        }
-                        created++;
-                    }
+                        DataElementDraftView draft = dataElementService.createDataElement(ctx, code, cmd);
+                        if (autoPublish) dataElementService.publish(ctx, draft.dataElementId());
+                        return "CREATED";
+                    });
+                    if ("CREATED".equals(outcome)) created++;
+                    else if ("UPDATED".equals(outcome)) updated++;
+                    else skipped++;
                 } catch (Exception ex) {
                     errors.add(new ExcelImportError(excelRowNo, code, ex.getMessage() != null ? ex.getMessage() : "导入失败"));
                 }
@@ -808,25 +811,22 @@ public class StandardExcelImportService {
 
                 String finalSummary = group.changeSummary.isEmpty() ? "Excel 批量导入" : group.changeSummary;
                 try {
-                    Optional<Long> existingId = codeSetService.findIdByCode(ctx.tenantId(), group.code);
-                    if (existingId.isPresent()) {
-                        if (overwrite) {
+                    String outcome = importTransaction.execute(status -> {
+                        Optional<Long> existingId = codeSetService.findIdByCode(ctx.tenantId(), group.code);
+                        if (existingId.isPresent()) {
+                            if (!overwrite) return "SKIPPED";
                             CodeSetDraftView current = codeSetService.getDraft(ctx.tenantId(), existingId.get());
                             codeSetService.saveDraft(ctx, existingId.get(), group.name, group.items, finalSummary, current.lockVersion());
-                            if (autoPublish) {
-                                codeSetService.publish(ctx, existingId.get());
-                            }
-                            updated++;
-                        } else {
-                            skipped++;
+                            if (autoPublish) codeSetService.publish(ctx, existingId.get());
+                            return "UPDATED";
                         }
-                    } else {
                         CodeSetDraftView draft = codeSetService.createCodeSet(ctx, group.code, group.name, group.items, finalSummary);
-                        if (autoPublish) {
-                            codeSetService.publish(ctx, draft.codeSetId());
-                        }
-                        created++;
-                    }
+                        if (autoPublish) codeSetService.publish(ctx, draft.codeSetId());
+                        return "CREATED";
+                    });
+                    if ("CREATED".equals(outcome)) created++;
+                    else if ("UPDATED".equals(outcome)) updated++;
+                    else skipped++;
                 } catch (Exception ex) {
                     errors.add(new ExcelImportError(group.firstRowNo, group.code, ex.getMessage() != null ? ex.getMessage() : "导入失败"));
                 }
@@ -842,20 +842,8 @@ public class StandardExcelImportService {
 
     // ==================== Helpers ====================
 
-    private record SubjectAreaRef(long id, Long parentId, String code, String name) {}
-
     private List<SubjectAreaRef> loadSubjectAreaRefs(long tenantId) {
-        return jdbcTemplate.query("""
-                SELECT id, parent_id, code, name
-                FROM mdl_subject_area
-                WHERE tenant_id = ?
-                ORDER BY COALESCE(parent_id, 0), id
-                """, (rs, rowNum) -> new SubjectAreaRef(
-                rs.getLong("id"),
-                rs.getObject("parent_id", Long.class),
-                rs.getString("code"),
-                rs.getString("name")
-        ), tenantId);
+        return subjectAreaQueryService.listOrderedByParent(tenantId);
     }
 
     private Map<Long, String> buildSubjectAreaPaths(List<SubjectAreaRef> list) {

@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.datamodeling.iam.mapper.SysApprovalRequestMapper">
+
+    <update id="decidePendingApproval">
+        UPDATE sys_approval_request
+        SET status = #{nextStatus},
+            approver_id = #{approverId},
+            decision_comment = #{comment},
+            decided_at = CURRENT_TIMESTAMP(3)
+        WHERE tenant_id = #{tenantId}
+          AND id = #{approvalId}
+          AND status = 'PENDING'
+          AND (workspace_id IS NULL OR workspace_id = #{workspaceId})
+    </update>
+
+    <select id="selectLatestForStandardForUpdate"
+            resultType="com.datamodeling.iam.model.entity.SysApprovalRequestEntity">
+        SELECT id, tenant_id, workspace_id, resource_type, resource_id, title, status,
+               requester_id, approver_id, decision_comment, created_at, decided_at
+        FROM sys_approval_request
+        WHERE tenant_id = #{tenantId}
+          AND resource_type = #{resourceType}
+          AND (resource_id = #{exactId} OR resource_id LIKE #{prefixLike})
+        ORDER BY id DESC
+        LIMIT 1
+        FOR UPDATE
+    </select>
+
+    <update id="consumeApprovedRequest">
+        UPDATE sys_approval_request
+        SET status = 'CONSUMED'
+        WHERE tenant_id = #{tenantId}
+          AND id = #{approvalId}
+          AND status = 'APPROVED'
+    </update>
+
+</mapper>

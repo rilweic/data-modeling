@@ -1,16 +1,25 @@
 <script setup lang="ts">
-import { Plus } from '@element-plus/icons-vue'
+import { Plus, Setting } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { onMounted, reactive, ref } from 'vue'
 import PageHeader from '../../components/PageHeader.vue'
-import { governanceApi, type ApprovalView } from '../../api/governance'
+import { governanceApi, type ApprovalConfigView, type ApprovalView } from '../../api/governance'
 import { usePermissions } from '../../utils/rbac'
 
 const perms = usePermissions()
 const loading = ref(false)
 const drawerVisible = ref(false)
+const configDialogVisible = ref(false)
+const configSaving = ref(false)
 const rows = ref<ApprovalView[]>([])
 const statusFilter = ref('')
+
+const policyForm = reactive<ApprovalConfigView>({
+  requirePublishApproval: false,
+  requireApprovalForControlled: false,
+  requireApprovalForProd: false,
+  requireStandardApproval: false,
+})
 
 const form = reactive({
   saving: false,
@@ -32,6 +41,7 @@ function resourceTypeLabel(type: string) {
 
 function statusMeta(status: string): { label: string; type: 'success' | 'warning' | 'danger' | 'info' } {
   if (status === 'APPROVED') return { label: '已通过', type: 'success' }
+  if (status === 'CONSUMED') return { label: '已生效', type: 'info' }
   if (status === 'REJECTED') return { label: '已驳回', type: 'danger' }
   if (status === 'PENDING') return { label: '待审批', type: 'warning' }
   return { label: status, type: 'info' }
@@ -90,12 +100,41 @@ async function decide(row: ApprovalView, approve: boolean) {
   }
 }
 
+async function openPolicyDialog() {
+  try {
+    const cfg = await governanceApi.getApprovalConfig()
+    policyForm.requirePublishApproval = cfg.requirePublishApproval
+    policyForm.requireApprovalForControlled = cfg.requireApprovalForControlled
+    policyForm.requireApprovalForProd = cfg.requireApprovalForProd
+    policyForm.requireStandardApproval = cfg.requireStandardApproval
+    configDialogVisible.value = true
+  } catch (e: any) {
+    ElMessage.error(e.message)
+  }
+}
+
+async function savePolicy() {
+  configSaving.value = true
+  try {
+    await governanceApi.updateApprovalConfig({ ...policyForm })
+    ElMessage.success('审批策略已更新')
+    configDialogVisible.value = false
+  } catch (e: any) {
+    ElMessage.error(e.message)
+  } finally {
+    configSaving.value = false
+  }
+}
+
 onMounted(load)
 </script>
 
 <template>
   <el-card shadow="never">
     <PageHeader title="审批中心" description="集中处理模型发布、数据元与码表变更审批申请">
+      <el-button v-if="perms.canManageWorkspaceConfig.value" :icon="Setting" @click="openPolicyDialog">
+        审批策略设置
+      </el-button>
       <el-button v-if="perms.canRunAudit.value" type="primary" :icon="Plus" @click="drawerVisible = true">
         发起审批
       </el-button>
@@ -167,6 +206,34 @@ onMounted(load)
       <template #footer>
         <el-button @click="drawerVisible = false">取消</el-button>
         <el-button type="primary" :loading="form.saving" @click="create">提交</el-button>
+      </template>
+    </el-dialog>
+
+    <el-dialog v-model="configDialogVisible" title="审批门禁策略设置" width="520px" :close-on-click-modal="false">
+      <el-alert
+        type="info"
+        :closable="false"
+        show-icon
+        style="margin-bottom: 16px"
+        title="开启对应门禁后，未通过审批的物化单或数据标准将被后端强制拦截，无法导出、执行或发布新版本。"
+      />
+      <el-form label-width="190px">
+        <el-form-item label="全部模型物化强制审批">
+          <el-switch v-model="policyForm.requirePublishApproval" />
+        </el-form-item>
+        <el-form-item label="受控环境物化强制审批">
+          <el-switch v-model="policyForm.requireApprovalForControlled" />
+        </el-form-item>
+        <el-form-item label="生产环境 (PROD) 强制审批">
+          <el-switch v-model="policyForm.requireApprovalForProd" />
+        </el-form-item>
+        <el-form-item label="数据元/码表发布强制审批">
+          <el-switch v-model="policyForm.requireStandardApproval" />
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="configDialogVisible = false">取消</el-button>
+        <el-button type="primary" :loading="configSaving" @click="savePolicy">保存策略</el-button>
       </template>
     </el-dialog>
   </el-card>

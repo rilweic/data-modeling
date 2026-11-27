@@ -17,6 +17,14 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 class MultiEngineAndUpgradeTest {
 
+    @Test
+    void codeSetVersionChangeRequiresManualReview() {
+        StandardUpgradeService svc = new StandardUpgradeService(null, null, null, null);
+        DataElementVersionSnapshot oldVersion = new DataElementVersionSnapshot(1L, 1L, 1, "DE_1", "状态", "status", null, "STRING", 64, null, true, null, 1L, 1, null, "", "admin", null);
+        DataElementVersionSnapshot newVersion = new DataElementVersionSnapshot(2L, 1L, 2, "DE_1", "状态", "status", null, "STRING", 64, null, true, null, 1L, 2, null, "", "admin", null);
+        assertThat(svc.classifyUpgradeTier(oldVersion, newVersion)).isEqualTo(UpgradeTier.BREAKING_MANUAL_ONLY);
+    }
+
     private final PostgresDialect pg = new PostgresDialect();
     private final DorisDialect doris = new DorisDialect();
 

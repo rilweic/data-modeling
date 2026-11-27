@@ -1,0 +1,65 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.datamodeling.publish.mapper.PubPublishPlanMapper">
+
+    <select id="findDeployedPlan" resultType="com.datamodeling.publish.model.entity.PubPublishPlanEntity">
+        SELECT p.canonical_target_key, p.datasource_id, p.physical_instance_id
+        FROM pub_env_deployment d
+        JOIN pub_publish_plan p ON p.id = d.last_publish_plan_id AND p.tenant_id = d.tenant_id
+            AND p.model_table_id = d.model_table_id AND p.environment_id = d.environment_id
+        WHERE d.tenant_id = #{tenantId} AND p.workspace_id = #{workspaceId}
+          AND d.model_table_id = #{modelTableId} AND d.environment_id = #{environmentId}
+          AND d.deployment_revision = #{revision}
+    </select>
+
+    <select id="selectPlanForUpdate"
+            resultType="com.datamodeling.publish.model.entity.PubPublishPlanEntity">
+        SELECT id, tenant_id, workspace_id, batch_id, parent_plan_id, plan_type,
+               model_table_id, model_version_no, environment_id, env_mapping_version,
+               base_deployment_revision, physical_instance_id, datasource_id,
+               canonical_target_key, baseline_snapshot_id, baseline_schema_hash,
+               target_schema_hash, max_data_risk, max_runtime_impact, exec_mode,
+               status, approval_id, created_by, created_at, updated_by, updated_at
+        FROM pub_publish_plan
+        WHERE tenant_id = #{tenantId}
+          AND workspace_id = #{workspaceId}
+          AND id = #{planId}
+        FOR UPDATE
+    </select>
+
+    <update id="bindApprovalToPlan">
+        UPDATE pub_publish_plan
+        SET approval_id = #{approvalId},
+            status = 'PENDING_APPROVAL',
+            updated_by = #{actorId}
+        WHERE tenant_id = #{tenantId}
+          AND workspace_id = #{workspaceId}
+          AND id = #{planId}
+          AND status IN ('READY', 'PENDING_APPROVAL')
+          AND (approval_id IS NULL OR approval_id = #{approvalId})
+    </update>
+
+    <update id="bindApprovalToBatch">
+        UPDATE pub_publish_plan
+        SET approval_id = #{approvalId},
+            status = 'PENDING_APPROVAL',
+            updated_by = #{actorId}
+        WHERE tenant_id = #{tenantId}
+          AND workspace_id = #{workspaceId}
+          AND batch_id = #{batchId}
+          AND status IN ('READY', 'PENDING_APPROVAL')
+          AND approval_id IS NULL
+    </update>
+
+    <update id="releasePlansByApproval">
+        UPDATE pub_publish_plan
+        SET status = #{nextStatus},
+            updated_by = #{actorId}
+        WHERE tenant_id = #{tenantId}
+          AND workspace_id = #{workspaceId}
+          AND approval_id = #{approvalId}
+          AND status = 'PENDING_APPROVAL'
+    </update>
+
+</mapper>

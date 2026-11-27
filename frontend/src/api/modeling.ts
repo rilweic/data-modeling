@@ -309,6 +309,8 @@ export interface PublishBatchView {
   overallStatus: 'PENDING_VERIFY' | 'READY' | 'COMPLETED' | 'PARTIAL_FAILED' | 'FAILED' | 'CANCELLED' | string
   totalPlans: number
   succeededCount: number
+  approvalCount: number
+  executingCount: number
   pendingVerifyCount: number
   failedCount: number
   cancelledCount: number

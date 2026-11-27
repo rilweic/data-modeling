@@ -27,8 +27,10 @@
 | 采集结果状态 | 判定条件 | 允许的后续动作 |
 | :--- | :--- | :--- |
 | **`EXISTS`** | 目标库在 `SCHEMATA` 可见、`TABLES` 返回 `TABLE_TYPE = 'BASE TABLE'`、且 `COLUMNS` 与 `STATISTICS` 均完整可读 | 参与差异比对、指纹计算、人工核验与稽核 |
-| **`TARGET_NOT_EXISTS`** | 目标库在 `SCHEMATA` 中明确可见（证实具备该库元数据可见权限），且 `TABLES` 返回 0 行 | 仅允许作为首次 `CREATE TABLE` 发布单的合法基线；稽核已部署表时记为 `TARGET_DROPPED` |
-| **`INTROSPECTION_UNKNOWN`** | 满足任一情况：① 连接超时/认证失败；② 目标库在 `SCHEMATA` 不可见（无法区分库不存在还是无权限）；③ 目标对象存在但为 `VIEW` 或非 `InnoDB` 受管表；④ `COLUMNS` / `STATISTICS` 查询异常或返回空列集 | **立即阻断**发布单生成、自动执行与核验确认；稽核记为 `UNKNOWN`（绝不判为一致） |
+| **`TARGET_NOT_EXISTS`** | 目标库在 `SCHEMATA` 中可见、`TABLES` 返回 0 行，且能确认当前账号具有该库范围或全局 `SELECT` 权限 | 仅允许作为首次 `CREATE TABLE` 发布单的合法基线；稽核已部署表时记为 `TARGET_DROPPED` |
+| **`INTROSPECTION_UNKNOWN`** | 满足任一情况：① 连接超时/认证失败；② 目标库不可见，或表不可见且无法确认账号有库范围/全局 `SELECT`；③ 目标对象存在但为 `VIEW` 或非 `InnoDB` 受管表；④ `COLUMNS` / `STATISTICS` 查询异常或返回空列集 | **立即阻断**发布单生成、自动执行与核验确认；稽核记为 `UNKNOWN`（绝不判为一致） |
+
+当前权限检查仅识别账号直接获得的 `SELECT` 权限；若权限仅通过角色授予，也会保守地返回 `UNKNOWN`。
 
 ---
 
@@ -87,8 +89,10 @@
 | **列级** | `biz_description`（平台业务说明） | ❌ | ❌ | ❌ | 无 | 纯平台文档 |
 | **列级** | `col_order`（列物理顺序） | 建表时生效 | ❌ | ❌ | `INFO` | 列顺序不同不阻断核验，不因仅顺序差异生成重建 DDL |
 | **约束/索引** | `primary_key`（有序主键值列列表） | ✅ | ✅ | ✅ | `ERROR` | 顺序敏感（`(a,b) != (b,a)`） |
-| **约束/索引** | `secondary_indexes`（索引名、是否唯一、有序索引列及前缀长度） | ✅ | ✅ | ✅ | `ERROR` | Phase 1 支持普通索引与唯一索引（B-Tree）；全文/空间/函数索引列为 `UNMANAGED` 并在采集时提示 |
+| **约束/索引** | `secondary_indexes`（索引名、是否唯一、有序索引列及前缀长度） | 方言支持 / V1 建模暂未开放 | ✅ | ✅ | `ERROR` | 方言层已实现 B-Tree 索引 Diff；当前 V1 建模界面尚未提供二级索引编辑，为防误删存量索引，凡采集到任意二级索引（含 B-Tree、FULLTEXT、SPATIAL 及函数索引）的线上表均保守阻断生成物化单，待建模索引管理上线后放开 |
 | **约束/索引** | 数据库物理外键（`FOREIGN KEY`） | ❌ | ❌ | ❌ | `WARN`（发现存量外键时提示） | 数仓表默认不生成物理外键，表间关联仅存于 `mdl_table_relation` |
+
+> **V1 表级引擎/字符集边界**：V1 建模表默认统一采用 `InnoDB + utf8mb4 + utf8mb4_0900_ai_ci`，暂不在模型层开放自定义表引擎或字符集修改，故不生成表级 `ENGINE/CHARSET/COLLATE` 变更 DDL；采集到非 `InnoDB` 物理表时返回 `INTROSPECTION_UNKNOWN` 阻断受管发布。
 
 > **`schema_hash` 计算契约**：仅序列化上表中「参与 `schema_hash` = ✅」的字段，按确定性 JSON 规范化（列按 `col_name` 字典序排列、二级索引按 `index_name` 字典序排列、键名固定顺序）后计算 SHA-256。
 

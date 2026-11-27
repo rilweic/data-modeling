@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.datamodeling.publish.mapper.PubTargetLockMapper">
+
+    <update id="renewOwnedLock">
+        UPDATE pub_target_lock SET lease_expire_at = DATE_ADD(CURRENT_TIMESTAMP(3), INTERVAL 5 MINUTE)
+        WHERE publish_plan_id = #{planId} AND lock_owner_id = #{owner} AND lock_state = 'ACTIVE'
+    </update>
+
+    <select id="lockExpiredTargets" resultType="com.datamodeling.publish.model.entity.PubTargetLockEntity">
+        SELECT id, publish_plan_id, tenant_id FROM pub_target_lock
+        WHERE lock_state = 'ACTIVE' AND lease_expire_at &lt; CURRENT_TIMESTAMP(3)
+        ORDER BY lease_expire_at, id LIMIT 32 FOR UPDATE SKIP LOCKED
+    </select>
+
+    <insert id="insertActiveLock">
+        INSERT INTO pub_target_lock
+          (tenant_id, physical_instance_id, canonical_target_key, publish_plan_id, lock_owner_id, lock_state, lease_expire_at)
+        VALUES
+          (#{tenantId}, #{physicalInstanceId}, #{targetKey}, #{planId}, #{owner}, 'ACTIVE', DATE_ADD(CURRENT_TIMESTAMP(3), INTERVAL 5 MINUTE))
+    </insert>
+
+    <select id="listWorkspaceTargetLocks"
+            resultType="com.datamodeling.publish.model.entity.PubTargetLockEntity">
+        SELECT l.id, l.tenant_id, l.physical_instance_id, l.canonical_target_key, l.publish_plan_id,
+               l.lock_owner_id, l.lock_state, l.locked_at, l.lease_expire_at, l.quarantine_reason
+        FROM pub_target_lock l
+        JOIN pub_publish_plan p ON p.id = l.publish_plan_id AND p.tenant_id = l.tenant_id
+        WHERE l.tenant_id = #{tenantId}
+          AND p.workspace_id = #{workspaceId}
+        ORDER BY l.locked_at DESC
+    </select>
+
+    <select id="selectQuarantinedLockDetail"
+            resultType="com.datamodeling.publish.mapper.PubTargetLockMapper$QuarantinedLockDetailRow">
+        SELECT l.id, l.physical_instance_id, l.canonical_target_key, l.publish_plan_id,
+               p.workspace_id, p.datasource_id
+        FROM pub_target_lock l
+        JOIN pub_publish_plan p ON p.id = l.publish_plan_id AND p.tenant_id = l.tenant_id
+        WHERE l.tenant_id = #{tenantId}
+          AND p.workspace_id = #{workspaceId}
+          AND l.id = #{lockId}
+          AND l.lock_state = 'QUARANTINED'
+        LIMIT 1 FOR UPDATE
+    </select>
+
+</mapper>

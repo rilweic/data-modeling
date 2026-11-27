@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.datamodeling.modeling.mapper.MdlTableDraftMapper">
+
+    <select id="selectDraftWithTable"
+            resultType="com.datamodeling.modeling.mapper.MdlTableDraftMapper$ModelDraftJoinRow">
+        SELECT t.id, t.engine_type, t.logical_db_name, d.base_version_no, d.subject_area_id, d.layer_id,
+               d.table_name, d.cn_name, d.table_type, d.biz_description, d.db_comment, d.lock_version
+        FROM mdl_table t
+        JOIN mdl_table_draft d ON d.model_table_id = t.id
+        WHERE t.tenant_id = #{tenantId}
+          AND t.workspace_id = #{workspaceId}
+          AND t.id = #{modelTableId}
+        LIMIT 1
+    </select>
+
+    <update id="updateDraftOptimistic">
+        UPDATE mdl_table_draft
+        SET subject_area_id = #{subjectAreaId},
+            layer_id = #{layerId},
+            table_name = #{tableName},
+            cn_name = #{cnName},
+            table_type = #{tableType},
+            biz_description = #{bizDescription},
+            db_comment = #{dbComment},
+            lock_version = lock_version + 1,
+            updated_by = #{updatedBy}
+        WHERE tenant_id = #{tenantId}
+          AND model_table_id = #{modelTableId}
+          AND lock_version = #{expectedLockVersion}
+    </update>
+
+    <update id="updateDraftOnReconcile">
+        UPDATE mdl_table_draft
+        SET db_comment = #{dbComment},
+            draft_source = 'REVERSE_RECONCILE',
+            lock_version = lock_version + 1,
+            updated_by = #{updatedBy}
+        WHERE tenant_id = #{tenantId}
+          AND model_table_id = #{modelTableId}
+    </update>
+
+</mapper>

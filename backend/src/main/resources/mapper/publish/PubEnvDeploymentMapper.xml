@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.datamodeling.publish.mapper.PubEnvDeploymentMapper">
+
+    <update id="tryUpdatePointer">
+        UPDATE pub_env_deployment
+        SET deployed_version_no = #{newModelVersionNo},
+            deployed_schema_hash = #{newSchemaHash},
+            env_mapping_version = #{expectedMappingVersion},
+            deployment_revision = deployment_revision + 1,
+            last_publish_plan_id = #{publishPlanId},
+            deployed_at = CURRENT_TIMESTAMP(3)
+        WHERE tenant_id = #{tenantId}
+          AND model_table_id = #{modelTableId}
+          AND environment_id = #{environmentId}
+          AND deployment_revision = #{expectedBaseRevision}
+    </update>
+
+</mapper>

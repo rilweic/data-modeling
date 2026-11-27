@@ -14,6 +14,7 @@ import {
 } from '../../api/modeling'
 import PageHeader from '../../components/PageHeader.vue'
 import { usePermissions } from '../../utils/rbac'
+import { buildSqlBundle, triggerSqlDownload } from '../../utils/sqlBundle'
 
 const router = useRouter()
 const perms = usePermissions()
@@ -30,12 +31,21 @@ const searchKeyword = ref('')
 
 const sqlDialog = reactive({
   visible: false,
+  exporting: false,
+  locked: false,
   title: '',
   subtitle: '',
+  batch: null as PublishBatchView | null,
   plans: [] as PublishPlanView[],
   mergedSql: '',
   filename: '',
 })
+
+const APPROVAL_LOCKED_STATUSES = ['PENDING_APPROVAL', 'NEEDS_APPROVAL', 'REJECTED']
+
+function isApprovalLockedPlan(plan: PublishPlanView): boolean {
+  return APPROVAL_LOCKED_STATUSES.includes(plan.status)
+}
 
 const verifyResultDialog = reactive({
   visible: false,
@@ -70,49 +80,17 @@ function summarizeDdl(sql: string): DiffSummaryItem[] {
     items.push({ kind: 'modify', badge: '~ 更新注释', text: '更新表级物理注释' })
   }
   if (!items.length) {
-    items.push({ kind: 'modify', badge: '~ DDL 变更', text: normalized.slice(0, 80) })
+    items.push({ kind: 'modify', badge: '~ DDL 变更', text: '表结构调整' })
   }
   return items
 }
 
 function summarizePlan(plan: PublishPlanView): DiffSummaryItem[] {
-  return plan.statements.flatMap((s) => summarizeDdl(s.ddlSql))
-}
-
-function buildSqlBundle(batch: PublishBatchView, plans: PublishPlanView[]): string {
-  const lines: string[] = [
-    `-- ============================================================`,
-    `-- 数仓建模平台 · 模型物化 DDL 脚本包`,
-    `-- 物化批次: ${batch.batchNo} | 目标环境: ${batch.envCode} (${batch.envName || batch.envCode})`,
-    ...(batch.remark ? [`-- 变更说明: ${batch.remark}`] : []),
-    `-- 共包含 ${plans.length} 张表`,
-    `-- ============================================================`,
-    '',
-  ]
-  for (const p of plans) {
-    lines.push(`-- ------------------------------------------------------------`)
-    lines.push(`-- 物化单 #${p.id} | 模型: ${p.tableName} (v${p.modelVersionNo})`)
-    lines.push(`-- 目标物理表: ${p.canonicalTargetKey}`)
-    lines.push(`-- ------------------------------------------------------------`)
-    for (const s of p.statements) {
-      const sql = s.ddlSql.trim()
-      lines.push(sql.endsWith(';') ? sql : `${sql};`)
-    }
-    lines.push('')
-  }
-  return lines.join('\n')
-}
-
-function triggerSqlDownload(content: string, filename: string) {
-  const blob = new Blob([content], { type: 'text/sql;charset=utf-8' })
-  const url = URL.createObjectURL(blob)
-  const a = document.createElement('a')
-  a.href = url
-  a.download = filename
-  document.body.appendChild(a)
-  a.click()
-  a.remove()
-  URL.revokeObjectURL(url)
+  return plan.statements.flatMap((s) => s.ddlSql ? summarizeDdl(s.ddlSql) : [{
+    kind: 'modify' as const,
+    badge: '结构变更',
+    text: `语句 #${s.seqNo} · 数据风险 ${s.dataRisk} · 执行影响 ${s.runtimeImpact}`,
+  }])
 }
 
 function formatTime(ts?: string | null) {
@@ -125,6 +103,10 @@ function batchStatusMeta(batch: PublishBatchView): {
   sub: string
 } {
   switch (batch.overallStatus) {
+    case 'EXECUTING':
+      return { label: '执行中', type: 'warning', sub: `${batch.executingCount} 张表正在执行 DDL` }
+    case 'PENDING_APPROVAL':
+      return { label: '待审批', type: 'warning', sub: `${batch.approvalCount} 张表等待审批` }
     case 'PENDING_VERIFY':
       return {
         label: '待核验',
@@ -227,7 +209,7 @@ const statusCounts = computed(() => {
   const list = envScopedBatches.value
   return {
     ALL: list.length,
-    PENDING_VERIFY: list.filter((b) => b.overallStatus === 'PENDING_VERIFY' || b.overallStatus === 'READY').length,
+    PENDING_VERIFY: list.filter((b) => b.pendingVerifyCount > 0).length,
     COMPLETED: list.filter((b) => b.overallStatus === 'COMPLETED').length,
     ABNORMAL: list.filter((b) => ['PARTIAL_FAILED', 'FAILED', 'CANCELLED'].includes(b.overallStatus)).length,
   }
@@ -236,7 +218,7 @@ const statusCounts = computed(() => {
 const filteredBatches = computed(() => {
   const kw = searchKeyword.value.trim().toLowerCase()
   return envScopedBatches.value.filter((b) => {
-    if (statusTab.value === 'PENDING_VERIFY' && !['PENDING_VERIFY', 'READY'].includes(b.overallStatus)) return false
+    if (statusTab.value === 'PENDING_VERIFY' && b.pendingVerifyCount === 0) return false
     if (statusTab.value === 'COMPLETED' && b.overallStatus !== 'COMPLETED') return false
     if (statusTab.value === 'ABNORMAL' && !['PARTIAL_FAILED', 'FAILED', 'CANCELLED'].includes(b.overallStatus)) return false
     if (kw) {
@@ -268,13 +250,29 @@ async function load() {
   }
 }
 
-function openBatchSql(batch: PublishBatchView, singlePlan?: PublishPlanView) {
-  const targetPlans = singlePlan ? [singlePlan] : batch.plans
-  const sql = buildSqlBundle(batch, targetPlans)
+async function openBatchSql(batch: PublishBatchView, singlePlan?: PublishPlanView) {
+  let targetPlans = singlePlan ? [singlePlan] : batch.plans
+  const hasLocked = targetPlans.some(isApprovalLockedPlan)
+
+  if (!hasLocked) {
+    actionLoadingId.value = batch.id
+    try {
+      targetPlans = await ensureBackendExported(targetPlans)
+    } catch (e: any) {
+      ElMessage.error(e.message)
+      return
+    } finally {
+      actionLoadingId.value = null
+    }
+  }
+
+  const sql = hasLocked ? '' : buildSqlBundle(batch, targetPlans)
+  sqlDialog.locked = hasLocked
   sqlDialog.title = singlePlan
     ? `物化单 #${singlePlan.id} · ${singlePlan.tableName} (v${singlePlan.modelVersionNo})`
     : `物化批次 ${batch.batchNo} · 变更摘要与 DDL`
   sqlDialog.subtitle = `${batch.envCode}（${batch.envName || batch.envCode}）· 共 ${targetPlans.length} 张表${batch.remark ? ` · ${batch.remark}` : ''}`
+  sqlDialog.batch = batch
   sqlDialog.plans = targetPlans
   sqlDialog.mergedSql = sql
   sqlDialog.filename = singlePlan
@@ -283,16 +281,70 @@ function openBatchSql(batch: PublishBatchView, singlePlan?: PublishPlanView) {
   sqlDialog.visible = true
 }
 
-function downloadBatchSql(batch: PublishBatchView) {
-  const sql = buildSqlBundle(batch, batch.plans)
-  const filename = `${batch.batchNo}-${batch.envCode}-${batch.plans.length}tables.sql`
-  triggerSqlDownload(sql, filename)
-  ElMessage.success(`已下载合并脚本 ${filename}`)
+/**
+ * Always sends ALL requested plan IDs to server-side exportPlansBatch so that:
+ * - approval gates, legacy DROP INDEX checks (including historical completed plans),
+ *   and atomic READY -> EXPORTED transitions are enforced on the server;
+ * - unvalidated statuses (CANCELLED / FAILED / EXECUTION_UNKNOWN) are excluded by the
+ *   server and never spliced back into the SQL bundle.
+ */
+async function ensureBackendExported(plans: PublishPlanView[]): Promise<PublishPlanView[]> {
+  if (!plans.length) {
+    throw new Error('当前批次没有可导出的有效发布单')
+  }
+  const hadReady = plans.some((p) => p.status === 'READY')
+  const exported = await publishApi.exportPlansBatch(plans.map((p) => p.id))
+  if (hadReady) {
+    load()
+  }
+  return exported
+}
+
+async function downloadBatchSql(batch: PublishBatchView) {
+  actionLoadingId.value = batch.id
+  try {
+    const validatedPlans = await ensureBackendExported(batch.plans)
+    const sql = buildSqlBundle(batch, validatedPlans)
+    const filename = `${batch.batchNo}-${batch.envCode}-${validatedPlans.length}tables.sql`
+    triggerSqlDownload(sql, filename)
+    ElMessage.success(`已导出并下载合并脚本 ${filename}`)
+  } catch (e: any) {
+    ElMessage.error(e.message)
+  } finally {
+    actionLoadingId.value = null
+  }
+}
+
+async function downloadModalSql() {
+  if (!sqlDialog.batch) return
+  sqlDialog.exporting = true
+  try {
+    const validatedPlans = await ensureBackendExported(sqlDialog.plans)
+    sqlDialog.plans = validatedPlans
+    sqlDialog.mergedSql = buildSqlBundle(sqlDialog.batch, validatedPlans)
+    triggerSqlDownload(sqlDialog.mergedSql, sqlDialog.filename)
+    ElMessage.success(`已导出并下载脚本 ${sqlDialog.filename}`)
+  } catch (e: any) {
+    ElMessage.error(e.message)
+  } finally {
+    sqlDialog.exporting = false
+  }
 }
 
 async function copyModalSql() {
-  await navigator.clipboard.writeText(sqlDialog.mergedSql)
-  ElMessage.success('SQL 已复制到剪贴板')
+  if (!sqlDialog.batch) return
+  sqlDialog.exporting = true
+  try {
+    const validatedPlans = await ensureBackendExported(sqlDialog.plans)
+    sqlDialog.plans = validatedPlans
+    sqlDialog.mergedSql = buildSqlBundle(sqlDialog.batch, validatedPlans)
+    await navigator.clipboard.writeText(sqlDialog.mergedSql)
+    ElMessage.success('SQL 已通过校验并复制到剪贴板')
+  } catch (e: any) {
+    ElMessage.error(e.message)
+  } finally {
+    sqlDialog.exporting = false
+  }
 }
 
 async function handleVerifyBatch(batch: PublishBatchView) {
@@ -625,11 +677,22 @@ onMounted(load)
 
     <!-- Batch / Single Plan DDL & Diff Modal -->
     <el-dialog v-model="sqlDialog.visible" :title="sqlDialog.title" width="760px" destroy-on-close>
+      <el-alert
+        v-if="sqlDialog.locked"
+        type="warning"
+        show-icon
+        :closable="false"
+        style="margin-bottom: 14px"
+        title="审批门禁生效：包含待审批或已驳回的发布单，已锁定可执行 DDL"
+        description="为防止未经审批的 SQL 绕过发布闭环，审批通过前仅展示变更摘要，禁止查看、复制或下载可执行 DDL。请先在「审批中心」完成审批。"
+      />
       <div class="sql-meta-bar">
         <span class="sql-sub">{{ sqlDialog.subtitle }}</span>
-        <div style="display: flex; gap: 8px">
-          <el-button size="small" :icon="CopyDocument" @click="copyModalSql">复制 SQL</el-button>
-          <el-button size="small" type="primary" plain :icon="Download" @click="triggerSqlDownload(sqlDialog.mergedSql, sqlDialog.filename)">
+        <div v-if="!sqlDialog.locked" style="display: flex; gap: 8px">
+          <el-button size="small" :icon="CopyDocument" :loading="sqlDialog.exporting" @click="copyModalSql">
+            复制 SQL
+          </el-button>
+          <el-button size="small" type="primary" plain :icon="Download" :loading="sqlDialog.exporting" @click="downloadModalSql">
             下载 .sql
           </el-button>
         </div>
@@ -652,7 +715,9 @@ onMounted(load)
             <span>{{ item.text }}</span>
           </li>
         </ul>
-        <pre v-for="s in p.statements" :key="s.seqNo" class="ddl-block">{{ s.ddlSql }}</pre>
+        <template v-if="!isApprovalLockedPlan(p) && !sqlDialog.locked">
+          <pre v-for="s in p.statements" :key="s.seqNo" class="ddl-block">{{ s.ddlSql }}</pre>
+        </template>
       </div>
     </el-dialog>
 

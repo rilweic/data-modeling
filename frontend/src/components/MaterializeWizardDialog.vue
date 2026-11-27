@@ -16,6 +16,7 @@ import {
   type SubjectAreaView,
 } from '../api/modeling'
 import { usePermissions } from '../utils/rbac'
+import { buildSqlBundle, triggerSqlDownload } from '../utils/sqlBundle'
 import SubjectAreaTreeSelect from './SubjectAreaTreeSelect.vue'
 
 const props = defineProps<{
@@ -203,42 +204,6 @@ function outcomeTag(outcome: string): { label: string; type: 'success' | 'warnin
   return { label: '失败', type: 'danger' }
 }
 
-function buildSqlBundle(batchNo: string, envCode: string, planList: PublishPlanView[], note: string): string {
-  const lines: string[] = [
-    `-- ============================================================`,
-    `-- 数仓建模平台 · 模型物化 DDL 脚本包`,
-    `-- 物化批次: ${batchNo} | 目标环境: ${envCode}`,
-    ...(note ? [`-- 变更说明: ${note}`] : []),
-    `-- 导出时间: ${new Date().toLocaleString()} | 共包含 ${planList.length} 张表`,
-    `-- ============================================================`,
-    '',
-  ]
-  for (const p of planList) {
-    lines.push(`-- ------------------------------------------------------------`)
-    lines.push(`-- 物化单 #${p.id} | 模型: ${p.tableName} (v${p.modelVersionNo})`)
-    lines.push(`-- 目标物理表: ${p.canonicalTargetKey}`)
-    lines.push(`-- ------------------------------------------------------------`)
-    for (const s of p.statements) {
-      const sql = s.ddlSql.trim()
-      lines.push(sql.endsWith(';') ? sql : `${sql};`)
-    }
-    lines.push('')
-  }
-  return lines.join('\n')
-}
-
-function triggerDownload(content: string, filename: string) {
-  const blob = new Blob([content], { type: 'text/sql;charset=utf-8' })
-  const url = URL.createObjectURL(blob)
-  const a = document.createElement('a')
-  a.href = url
-  a.download = filename
-  document.body.appendChild(a)
-  a.click()
-  a.remove()
-  URL.revokeObjectURL(url)
-}
-
 function syncTableSelectionUI() {
   nextTick(() => {
     const tbl = pickerTableRef.value
@@ -343,11 +308,25 @@ async function handleCommit(action: 'DIRECT_EXEC' | 'EXPORT_SQL', safeOnly = fal
     committedAction.value = action
 
     if (action === 'EXPORT_SQL' && res.batch && res.batch.plans.length) {
-      const content = buildSqlBundle(res.batch.batchNo, res.batch.envCode, res.batch.plans, res.batch.remark ?? '')
-      const filename = `${res.batch.batchNo}-${res.batch.envCode}-${res.batch.plans.length}tables.sql`
-      lastDownloadedSql.value = content
-      lastDownloadedFilename.value = filename
-      triggerDownload(content, filename)
+      const exportedPlans = res.batch.plans.filter((p) => p.status === 'EXPORTED')
+      if (exportedPlans.length) {
+        const content = buildSqlBundle(
+          {
+            batchNo: res.batch.batchNo,
+            envCode: res.batch.envCode,
+            envName: res.batch.envName,
+            remark: res.batch.remark,
+          },
+          exportedPlans
+        )
+        const filename = `${res.batch.batchNo}-${res.batch.envCode}-${exportedPlans.length}tables.sql`
+        lastDownloadedSql.value = content
+        lastDownloadedFilename.value = filename
+        triggerSqlDownload(content, filename)
+      } else {
+        lastDownloadedSql.value = ''
+        lastDownloadedFilename.value = ''
+      }
     }
 
     stage.value = 'receipt'
@@ -577,7 +556,8 @@ watch([subjectAreaFilter, layerFilter], () => {
                       {{ runtimeTag(s.runtimeImpact).text }}
                     </el-tag>
                   </div>
-                  <pre class="mini-ddl">{{ s.ddlSql }}</pre>
+                  <pre v-if="s.ddlSql" class="mini-ddl">{{ s.ddlSql }}</pre>
+                  <span v-else>审批通过后可导出 SQL</span>
                 </div>
               </div>
             </template>
@@ -647,12 +627,13 @@ watch([subjectAreaFilter, layerFilter], () => {
     <div v-else class="stage-pane">
       <template v-if="committedAction === 'EXPORT_SQL' && commitResult?.batch">
         <el-result
+          v-if="lastDownloadedSql"
           icon="success"
           :title="`已打包导出 SQL（批次 ${commitResult.batch.batchNo}）`"
-          :sub-title="`合并脚本 ${lastDownloadedFilename} 已自动下载，批次内 ${commitResult.batch.totalPlans} 张表已进入「待核验」状态。DBA 执行完毕后，在「物化记录」中对该批次点一次「整批核验」即可闭环。`"
+          :sub-title="`合并脚本 ${lastDownloadedFilename} 已自动下载，批次内 ${commitResult.batch.plans.filter((p) => p.status === 'EXPORTED').length} 张表已进入「待核验」状态。DBA 执行完毕后，在「物化记录」中对该批次点一次「整批核验」即可闭环。`"
         >
           <template #extra>
-            <el-button :icon="Download" @click="triggerDownload(lastDownloadedSql, lastDownloadedFilename)">
+            <el-button :icon="Download" @click="triggerSqlDownload(lastDownloadedSql, lastDownloadedFilename)">
               再次下载 SQL
             </el-button>
             <el-button @click="copyDownloadedSql">
@@ -660,6 +641,12 @@ watch([subjectAreaFilter, layerFilter], () => {
             </el-button>
           </template>
         </el-result>
+        <el-result
+          v-else
+          icon="warning"
+          :title="`已创建物化批次，等待审批（批次 ${commitResult.batch.batchNo}）`"
+          :sub-title="`当前环境/工作空间已启用发布审批门禁，批次内 ${commitResult.batch.totalPlans} 张表正处于「待审批」状态，暂不可导出或下载可执行 SQL。请先前往「审批中心」完成审批后，再在「物化记录」中导出脚本并核验。`"
+        />
       </template>
 
       <template v-else-if="commitResult">
