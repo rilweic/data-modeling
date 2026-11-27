@@ -27,11 +27,13 @@ import com.datamodeling.publish.mapper.PubEnvDeploymentMapper;
 import com.datamodeling.publish.mapper.PubLiveSnapshotMapper;
 import com.datamodeling.publish.mapper.PubPublishPlanMapper;
 import com.datamodeling.publish.mapper.PubPublishStatementMapper;
+import com.datamodeling.publish.mapper.PubTargetLockMapper;
 import com.datamodeling.publish.model.entity.PubBatchEntity;
 import com.datamodeling.publish.model.entity.PubEnvDeploymentEntity;
 import com.datamodeling.publish.model.entity.PubLiveSnapshotEntity;
 import com.datamodeling.publish.model.entity.PubPublishPlanEntity;
 import com.datamodeling.publish.model.entity.PubPublishStatementEntity;
+import com.datamodeling.publish.model.entity.PubTargetLockEntity;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -58,6 +60,7 @@ public class PublishAndAuditService {
     private final PubPublishStatementMapper publishStatementMapper;
     private final PubLiveSnapshotMapper liveSnapshotMapper;
     private final PubEnvDeploymentMapper envDeploymentMapper;
+    private final PubTargetLockMapper targetLockMapper;
     private final ModelingService modelingService;
     private final EnvironmentService envService;
     private final GovernanceAndUserService governanceService;
@@ -76,6 +79,7 @@ public class PublishAndAuditService {
             PubPublishStatementMapper publishStatementMapper,
             PubLiveSnapshotMapper liveSnapshotMapper,
             PubEnvDeploymentMapper envDeploymentMapper,
+            PubTargetLockMapper targetLockMapper,
             ModelingService modelingService,
             EnvironmentService envService,
             GovernanceAndUserService governanceService,
@@ -91,6 +95,7 @@ public class PublishAndAuditService {
         this.publishStatementMapper = publishStatementMapper;
         this.liveSnapshotMapper = liveSnapshotMapper;
         this.envDeploymentMapper = envDeploymentMapper;
+        this.targetLockMapper = targetLockMapper;
         this.modelingService = modelingService;
         this.envService = envService;
         this.governanceService = governanceService;
@@ -108,6 +113,8 @@ public class PublishAndAuditService {
 
     public record PublishPlanView(
             long id,
+            String planType,
+            Long parentPlanId,
             long modelTableId,
             String tableName,
             int modelVersionNo,
@@ -381,6 +388,270 @@ public class PublishAndAuditService {
                                              int modelVersionNo, long environmentId) {
         return createPublishPlanInternal(ctx, workspaceId, modelTableId, modelVersionNo, environmentId, false, null, "EXPORT_MANUAL")
                 .orElseThrow();
+    }
+
+    /**
+     * Generates an explicit ROLLBACK publish plan targeting a historical published version older than
+     * the environment's currently deployed version. Performs live JDBC introspection OUTSIDE any DB transaction.
+     */
+    public PublishPlanView createRollbackPlan(
+            RequestContext ctx, long workspaceId, long modelTableId,
+            int targetModelVersionNo, long environmentId, String reason
+    ) {
+        EnvironmentView env = envService.getEnvironment(ctx.tenantId(), environmentId);
+        if (env.workspaceId() != workspaceId) {
+            throw new DomainException(HttpStatus.NOT_FOUND, "逻辑环境不属于当前工作空间: " + environmentId);
+        }
+        boolean isControlled = !EnvironmentService.MODE_DIRECT.equalsIgnoreCase(env.controlMode());
+        if (isControlled || "PROD".equalsIgnoreCase(env.envCode())) {
+            RoleGuard.requireAny(ctx, RoleGuard.TENANT_ADMIN, RoleGuard.WORKSPACE_ADMIN);
+        } else {
+            RoleGuard.requireAny(ctx, RoleGuard.TENANT_ADMIN, RoleGuard.WORKSPACE_ADMIN, RoleGuard.DW_DEVELOPER);
+        }
+
+        modelingService.requireTableInWorkspace(ctx.tenantId(), workspaceId, modelTableId);
+        EnvDeploymentState currentDeploy = deploymentPointerService.load(ctx.tenantId(), modelTableId, environmentId);
+        if (currentDeploy == null) {
+            throw new DomainException(HttpStatus.CONFLICT, "目标环境 [" + env.envCode() + "] 尚未部署该模型表，无法发起版本回滚");
+        }
+        if (targetModelVersionNo <= 0 || targetModelVersionNo >= currentDeploy.deployedVersionNo()) {
+            throw new DomainException(HttpStatus.BAD_REQUEST,
+                    "回滚目标版本 v" + targetModelVersionNo + " 必须低于当前环境已部署版本 v" + currentDeploy.deployedVersionNo());
+        }
+
+        ModelVersionSnapshot ver = modelingService.getVersion(ctx.tenantId(), modelTableId, targetModelVersionNo);
+        if (!"MYSQL".equalsIgnoreCase(ver.engineType())) {
+            throw new DomainException(HttpStatus.NOT_IMPLEMENTED,
+                    "当前版本仅支持 MySQL 8.0 的显式回滚发布单，引擎 [" + ver.engineType() + "] 暂未接入");
+        }
+        DbMappingView mapping = envService.listDbMappings(ctx.tenantId(), workspaceId).stream()
+                .filter(m -> m.environmentId() == environmentId && m.engineType().equalsIgnoreCase(ver.engineType())
+                        && m.logicalDbName().equals(ver.logicalDbName()))
+                .findFirst()
+                .orElseThrow(() -> new DomainException(HttpStatus.BAD_REQUEST,
+                        "当前环境未配置逻辑库 [" + ver.logicalDbName() + "] 的物理数据源映射"));
+
+        DatasourceWithSecret ds = envService.loadDatasourceSecret(ctx.tenantId(), workspaceId, mapping.datasourceId());
+        String targetKey = mysql8Dialect.normalizeTargetKey(mapping.physicalSchema(), null, ver.tableName(), ds.caseSensitivityMode());
+        requireNoActiveOrQuarantinedLock(ctx.tenantId(), ds.physicalInstanceId(), targetKey);
+
+        // Remote JDBC introspection strictly OUTSIDE DB transaction
+        IntrospectResult live = introspector.introspectTable(
+                ds.host(), ds.port(), ds.username(), ds.password(),
+                mapping.physicalSchema(), ver.tableName(), ds.caseSensitivityMode());
+        if (live.state() == IntrospectState.INTROSPECTION_UNKNOWN) {
+            throw new DomainException(HttpStatus.BAD_GATEWAY,
+                    "无法采集目标表结构 (INTROSPECTION_UNKNOWN)，已阻断生成回滚发布单：" + live.errorMessage());
+        }
+        ensureNoUnmanagedIndexes(live);
+
+        CanonicalTableSchema targetSchema = modelingService.toCanonicalSchema(
+                ver.tableName(), ver.dbComment(), ver.columns(), ver.indexes());
+        DiffPlan diff = mysql8Dialect.planDiff(mapping.physicalSchema(), live.schema(), targetSchema);
+        if (diff.statements().isEmpty()) {
+            throw new DomainException(HttpStatus.CONFLICT,
+                    "线上物理表结构已与目标历史版本 v" + targetModelVersionNo + " 一致，无需生成回滚 DDL 发布单");
+        }
+
+        boolean approvalRequired = isApprovalRequiredByPolicy(ctx.tenantId(), workspaceId, env.envCode(), env.controlMode());
+        String initialStatus = approvalRequired ? PublishStatus.PENDING_APPROVAL.name() : PublishStatus.READY.name();
+        String batchRemark = "显式回滚：v" + currentDeploy.deployedVersionNo() + " → v" + targetModelVersionNo
+                + (reason != null && !reason.isBlank() ? "（" + reason.trim() + "）" : "");
+
+        return verifyTransaction.execute(tx -> {
+            modelingService.claimOrVerifyTargetOwner(ctx, ds.physicalInstanceId(), targetKey, modelTableId, environmentId);
+            long snapshotId = saveLiveSnapshot(ctx.tenantId(), ds.physicalInstanceId(), ds.id(), targetKey, live);
+            EnvDeploymentState latestDeploy = deploymentPointerService.load(ctx.tenantId(), modelTableId, environmentId);
+            int baseRev = latestDeploy == null ? 0 : latestDeploy.deploymentRevision();
+
+            long batchId = insertSinglePlanBatch(ctx.tenantId(), workspaceId, environmentId, "RBK", "EXPORT_MANUAL", batchRemark, ctx.actorId());
+            long planId = insertPlanAndStatements(
+                    ctx, workspaceId, batchId, null, "ROLLBACK", modelTableId, targetModelVersionNo,
+                    environmentId, mapping.mappingVersion(), baseRev, ds.physicalInstanceId(), ds.id(),
+                    targetKey, snapshotId, live.schemaHash(), ver.canonicalSchemaHash(), diff,
+                    "EXPORT_MANUAL", initialStatus);
+
+            auditWriter.recordAudit(ctx.tenantId(), workspaceId, ctx.actorId(), "CREATE_ROLLBACK_PLAN",
+                    "PUBLISH_PLAN", String.valueOf(planId),
+                    "v" + currentDeploy.deployedVersionNo(), targetKey + " v" + targetModelVersionNo, batchRemark);
+            return getPublishPlan(ctx.tenantId(), planId);
+        });
+    }
+
+    /**
+     * Creates a continuation / recovery publish plan linked via parent_plan_id after an interrupted
+     * PARTIAL_FAILED or EXECUTION_UNKNOWN plan, once any target lock / quarantine has been cleared.
+     * Re-introspects live MySQL OUTSIDE DB transaction so only remaining delta statements are planned.
+     */
+    public PublishPlanView createContinuationPlan(RequestContext ctx, long parentPlanId) {
+        PubPublishPlanEntity parent = publishPlanMapper.selectOne(Wrappers.<PubPublishPlanEntity>lambdaQuery()
+                .eq(PubPublishPlanEntity::getTenantId, ctx.tenantId())
+                .eq(PubPublishPlanEntity::getWorkspaceId, RoleGuard.DEFAULT_WORKSPACE_ID)
+                .eq(PubPublishPlanEntity::getId, parentPlanId)
+                .last("LIMIT 1"));
+        if (parent == null) {
+            throw new DomainException(HttpStatus.NOT_FOUND, "原发布单不存在或不属于当前工作空间: " + parentPlanId);
+        }
+
+        EnvironmentView env = envService.getEnvironment(ctx.tenantId(), parent.getEnvironmentId());
+        boolean isControlled = !EnvironmentService.MODE_DIRECT.equalsIgnoreCase(env.controlMode());
+        if (isControlled || "PROD".equalsIgnoreCase(env.envCode())) {
+            RoleGuard.requireAny(ctx, RoleGuard.TENANT_ADMIN, RoleGuard.WORKSPACE_ADMIN);
+        } else {
+            RoleGuard.requireAny(ctx, RoleGuard.TENANT_ADMIN, RoleGuard.WORKSPACE_ADMIN, RoleGuard.DW_DEVELOPER);
+        }
+
+        String parentStatus = parent.getStatus();
+        if (!PublishStatus.PARTIAL_FAILED.name().equals(parentStatus)
+                && !PublishStatus.EXECUTION_UNKNOWN.name().equals(parentStatus)) {
+            throw new DomainException(HttpStatus.CONFLICT,
+                    "仅 PARTIAL_FAILED 或 EXECUTION_UNKNOWN 状态的中断发布单支持生成续单，当前状态：" + parentStatus);
+        }
+
+        // Fail-closed: MUST ensure target lock / quarantine is completely cleared before generating continuation plan
+        requireNoActiveOrQuarantinedLock(ctx.tenantId(), parent.getPhysicalInstanceId(), parent.getCanonicalTargetKey());
+
+        long workspaceId = parent.getWorkspaceId();
+        long modelTableId = parent.getModelTableId();
+        int targetVersionNo = parent.getModelVersionNo();
+        long environmentId = parent.getEnvironmentId();
+
+        ModelVersionSnapshot ver = modelingService.getVersion(ctx.tenantId(), modelTableId, targetVersionNo);
+        DbMappingView mapping = envService.listDbMappings(ctx.tenantId(), workspaceId).stream()
+                .filter(m -> m.environmentId() == environmentId && m.engineType().equalsIgnoreCase(ver.engineType())
+                        && m.logicalDbName().equals(ver.logicalDbName()))
+                .findFirst()
+                .orElseThrow(() -> new DomainException(HttpStatus.BAD_REQUEST,
+                        "当前环境未配置逻辑库 [" + ver.logicalDbName() + "] 的物理数据源映射"));
+
+        DatasourceWithSecret ds = envService.loadDatasourceSecret(ctx.tenantId(), workspaceId, mapping.datasourceId());
+        String targetKey = mysql8Dialect.normalizeTargetKey(mapping.physicalSchema(), null, ver.tableName(), ds.caseSensitivityMode());
+        if (!Objects.equals(targetKey, parent.getCanonicalTargetKey()) || ds.physicalInstanceId() != parent.getPhysicalInstanceId()) {
+            requireNoActiveOrQuarantinedLock(ctx.tenantId(), ds.physicalInstanceId(), targetKey);
+        }
+
+        // Fresh live introspection OUTSIDE DB transaction so already-applied DDL statements are NOT repeated
+        IntrospectResult live = introspector.introspectTable(
+                ds.host(), ds.port(), ds.username(), ds.password(),
+                mapping.physicalSchema(), ver.tableName(), ds.caseSensitivityMode());
+        if (live.state() == IntrospectState.INTROSPECTION_UNKNOWN) {
+            throw new DomainException(HttpStatus.BAD_GATEWAY,
+                    "无法重新采集目标表结构 (INTROSPECTION_UNKNOWN)，已阻断生成续单：" + live.errorMessage());
+        }
+        ensureNoUnmanagedIndexes(live);
+
+        CanonicalTableSchema targetSchema = modelingService.toCanonicalSchema(
+                ver.tableName(), ver.dbComment(), ver.columns(), ver.indexes());
+        DiffPlan diff = mysql8Dialect.planDiff(mapping.physicalSchema(), live.schema(), targetSchema);
+        if (diff.statements().isEmpty()) {
+            throw new DomainException(HttpStatus.CONFLICT,
+                    "重新采集发现目标物理表已与目标版本 v" + targetVersionNo + " 完全一致，无需继续执行剩余 DDL");
+        }
+
+        boolean approvalRequired = isApprovalRequiredByPolicy(ctx.tenantId(), workspaceId, env.envCode(), env.controlMode());
+        String initialStatus = approvalRequired ? PublishStatus.PENDING_APPROVAL.name() : PublishStatus.READY.name();
+        String planType = parent.getPlanType() != null && !parent.getPlanType().isBlank() ? parent.getPlanType() : "NORMAL";
+        String execMode = parent.getExecMode() != null && !parent.getExecMode().isBlank() ? parent.getExecMode() : "EXPORT_MANUAL";
+        String batchRemark = "中断续单（继承自单 #" + parentPlanId + "，目标 v" + targetVersionNo + "）";
+
+        return verifyTransaction.execute(tx -> {
+            modelingService.claimOrVerifyTargetOwner(ctx, ds.physicalInstanceId(), targetKey, modelTableId, environmentId);
+            long snapshotId = saveLiveSnapshot(ctx.tenantId(), ds.physicalInstanceId(), ds.id(), targetKey, live);
+            EnvDeploymentState latestDeploy = deploymentPointerService.load(ctx.tenantId(), modelTableId, environmentId);
+            int baseRev = latestDeploy == null ? 0 : latestDeploy.deploymentRevision();
+
+            long batchId = insertSinglePlanBatch(ctx.tenantId(), workspaceId, environmentId, "CNT", execMode, batchRemark, ctx.actorId());
+            long newPlanId = insertPlanAndStatements(
+                    ctx, workspaceId, batchId, parentPlanId, planType, modelTableId, targetVersionNo,
+                    environmentId, mapping.mappingVersion(), baseRev, ds.physicalInstanceId(), ds.id(),
+                    targetKey, snapshotId, live.schemaHash(), ver.canonicalSchemaHash(), diff,
+                    execMode, initialStatus);
+
+            auditWriter.recordAudit(ctx.tenantId(), workspaceId, ctx.actorId(), "CREATE_CONTINUATION_PLAN",
+                    "PUBLISH_PLAN", String.valueOf(newPlanId),
+                    "parent:#" + parentPlanId, targetKey + " v" + targetVersionNo, batchRemark);
+            return getPublishPlan(ctx.tenantId(), newPlanId);
+        });
+    }
+
+    private void requireNoActiveOrQuarantinedLock(long tenantId, long physicalInstanceId, String targetKey) {
+        Long activeLocks = targetLockMapper.selectCount(Wrappers.<PubTargetLockEntity>lambdaQuery()
+                .eq(PubTargetLockEntity::getTenantId, tenantId)
+                .eq(PubTargetLockEntity::getPhysicalInstanceId, physicalInstanceId)
+                .eq(PubTargetLockEntity::getCanonicalTargetKey, targetKey));
+        if (activeLocks != null && activeLocks > 0L) {
+            throw new DomainException(HttpStatus.CONFLICT,
+                    "目标表 [" + targetKey + "] 仍存在执行锁或 QUARANTINED 隔离锁，请先在「物化记录」完成人工核查并解除隔离后再操作");
+        }
+    }
+
+    private long insertSinglePlanBatch(long tenantId, long workspaceId, long environmentId,
+                                       String prefix, String execMode, String remark, String actorId) {
+        String tempBatchNo = prefix + "-TMP-" + UUID.randomUUID().toString().substring(0, 8);
+        PubBatchEntity batchEntity = new PubBatchEntity();
+        batchEntity.setTenantId(tenantId);
+        batchEntity.setWorkspaceId(workspaceId);
+        batchEntity.setBatchNo(tempBatchNo);
+        batchEntity.setEnvironmentId(environmentId);
+        batchEntity.setExecMode(execMode);
+        batchEntity.setRemark(remark);
+        batchEntity.setCreatedBy(actorId);
+        batchEntity.setUpdatedBy(actorId);
+        batchMapper.insert(batchEntity);
+
+        long batchId = batchEntity.getId();
+        String finalBatchNo = prefix + "-" + LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMdd"))
+                + "-" + String.format("%04d", batchId);
+        batchMapper.update(null, Wrappers.<PubBatchEntity>lambdaUpdate()
+                .set(PubBatchEntity::getBatchNo, finalBatchNo)
+                .eq(PubBatchEntity::getId, batchId));
+        return batchId;
+    }
+
+    private long insertPlanAndStatements(
+            RequestContext ctx, long workspaceId, Long batchId, Long parentPlanId, String planType,
+            long modelTableId, int modelVersionNo, long environmentId, int mappingVersion, int baseRevision,
+            long physicalInstanceId, long datasourceId, String targetKey, long snapshotId,
+            String baselineHash, String targetHash, DiffPlan diff, String execMode, String initialStatus
+    ) {
+        PubPublishPlanEntity planEntity = new PubPublishPlanEntity();
+        planEntity.setTenantId(ctx.tenantId());
+        planEntity.setWorkspaceId(workspaceId);
+        planEntity.setBatchId(batchId);
+        planEntity.setParentPlanId(parentPlanId);
+        planEntity.setPlanType(planType);
+        planEntity.setModelTableId(modelTableId);
+        planEntity.setModelVersionNo(modelVersionNo);
+        planEntity.setEnvironmentId(environmentId);
+        planEntity.setEnvMappingVersion(mappingVersion);
+        planEntity.setBaseDeploymentRevision(baseRevision);
+        planEntity.setPhysicalInstanceId(physicalInstanceId);
+        planEntity.setDatasourceId(datasourceId);
+        planEntity.setCanonicalTargetKey(targetKey);
+        planEntity.setBaselineSnapshotId(snapshotId);
+        planEntity.setBaselineSchemaHash(baselineHash);
+        planEntity.setTargetSchemaHash(targetHash);
+        planEntity.setMaxDataRisk(diff.maxDataRisk().name());
+        planEntity.setMaxRuntimeImpact(diff.maxRuntimeImpact().name());
+        planEntity.setExecMode(execMode != null ? execMode : "EXPORT_MANUAL");
+        planEntity.setStatus(initialStatus);
+        planEntity.setCreatedBy(ctx.actorId());
+        planEntity.setUpdatedBy(ctx.actorId());
+        publishPlanMapper.insert(planEntity);
+
+        long planId = planEntity.getId();
+        for (DdlStatement stmt : diff.statements()) {
+            PubPublishStatementEntity st = new PubPublishStatementEntity();
+            st.setTenantId(ctx.tenantId());
+            st.setPublishPlanId(planId);
+            st.setSeqNo(stmt.seqNo());
+            st.setDdlSql(stmt.ddlSql());
+            st.setDataRisk(stmt.dataRisk().name());
+            st.setRuntimeImpact(stmt.runtimeImpact().name());
+            st.setStatus("PENDING");
+            publishStatementMapper.insert(st);
+        }
+        return planId;
     }
 
     private Optional<PublishPlanView> createPublishPlanInternal(
@@ -1126,7 +1397,10 @@ public class PublishAndAuditService {
         ModelTableIdentity tbl = modelingService.findTableIdentity(tenantId, RoleGuard.DEFAULT_WORKSPACE_ID, e.getModelTableId());
         EnvironmentView env = envService.getEnvironment(tenantId, e.getEnvironmentId());
         return new PublishPlanView(
-                e.getId(), e.getModelTableId(),
+                e.getId(),
+                e.getPlanType() != null ? e.getPlanType() : "NORMAL",
+                e.getParentPlanId(),
+                e.getModelTableId(),
                 tbl != null ? tbl.tableName() : ("#" + e.getModelTableId()),
                 e.getModelVersionNo(), e.getEnvironmentId(), env.envCode(),
                 e.getCanonicalTargetKey(), e.getMaxDataRisk(), e.getMaxRuntimeImpact(),
@@ -1167,6 +1441,8 @@ public class PublishAndAuditService {
         EnvironmentView env = envMap.get(e.getEnvironmentId());
         return new PublishPlanView(
                 e.getId(),
+                e.getPlanType() != null ? e.getPlanType() : "NORMAL",
+                e.getParentPlanId(),
                 e.getModelTableId(),
                 tableNames.getOrDefault(e.getModelTableId(), "#" + e.getModelTableId()),
                 e.getModelVersionNo(),

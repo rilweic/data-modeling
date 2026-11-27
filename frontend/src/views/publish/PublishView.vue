@@ -442,6 +442,25 @@ async function handleCancelSinglePlan(plan: PublishPlanView) {
   }
 }
 
+async function handleCreateContinuationPlan(plan: PublishPlanView) {
+  try {
+    await ElMessageBox.confirm(
+      `确认基于中断单 #${plan.id}（${plan.tableName} v${plan.modelVersionNo}）重新采集线上结构并生成续单？已执行的语句不会重复生成。`,
+      '生成中断续单',
+      { type: 'warning', confirmButtonText: '生成续单', cancelButtonText: '取消' }
+    )
+  } catch {
+    return
+  }
+  try {
+    const next = await publishApi.createContinuationPlan(plan.id)
+    ElMessage.success(`已生成续单 #${next.id}（继承自 #${plan.id}，共 ${next.statements.length} 条待执行语句）`)
+    load()
+  } catch (e: any) {
+    ElMessage.error(e.message)
+  }
+}
+
 async function clearQuarantine(lock: TargetLockView) {
   try {
     const { value } = await ElMessageBox.prompt(
@@ -566,6 +585,8 @@ onMounted(load)
                       <code>{{ row.tableName }}</code>
                     </el-button>
                     <el-tag size="small" type="info" effect="light">v{{ row.modelVersionNo }}</el-tag>
+                    <el-tag v-if="row.planType === 'ROLLBACK'" size="small" type="warning" effect="plain">回滚单</el-tag>
+                    <el-tag v-if="row.parentPlanId" size="small" type="info" effect="plain">续单 #{{ row.parentPlanId }}</el-tag>
                   </div>
                   <div class="target-sub">{{ row.canonicalTargetKey }}</div>
                 </template>
@@ -601,6 +622,15 @@ onMounted(load)
                       @click="handleVerifySinglePlan(row)"
                     >
                       核验
+                    </el-button>
+                    <el-button
+                      v-if="canVerifyInEnv(batch) && (row.status === 'PARTIAL_FAILED' || row.status === 'EXECUTION_UNKNOWN')"
+                      link
+                      type="warning"
+                      size="small"
+                      @click="handleCreateContinuationPlan(row)"
+                    >
+                      生成续单
                     </el-button>
                     <el-button
                       v-if="['DRAFT', 'PENDING_APPROVAL', 'READY', 'VERIFY_FAILED'].includes(row.status)"

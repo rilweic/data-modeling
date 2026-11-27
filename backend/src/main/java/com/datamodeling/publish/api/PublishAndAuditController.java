@@ -49,6 +49,8 @@ public class PublishAndAuditController {
     }
 
     public record CreatePlanReq(@NotNull Long modelTableId, @NotNull Integer modelVersionNo, @NotNull Long environmentId) {}
+    public record CreateRollbackPlanReq(@NotNull Long modelTableId, @NotNull Integer targetModelVersionNo,
+                                        @NotNull Long environmentId, String reason) {}
     public record BatchCreatePlansReq(@NotNull Long environmentId, @NotNull List<BatchPlanItemInput> items, boolean skipIfNoDiff) {}
     public record PreviewMaterializeReq(@NotNull Long environmentId, @NotNull List<BatchPlanItemInput> items) {}
     public record CommitBatchReq(@NotNull Long environmentId, @NotNull List<BatchPlanItemInput> items,
@@ -127,6 +129,24 @@ public class PublishAndAuditController {
         RoleGuard.requireAny(ctx, RoleGuard.TENANT_ADMIN, RoleGuard.WORKSPACE_ADMIN, RoleGuard.DW_DEVELOPER);
         return service.createPublishPlan(ctx, workspaceId,
                 body.modelTableId(), body.modelVersionNo(), body.environmentId());
+    }
+
+    @PostMapping("/publish/plans/rollback")
+    public PublishPlanView createRollbackPlan(HttpServletRequest req,
+                                              @RequestParam(defaultValue = "1") long workspaceId,
+                                              @Valid @RequestBody CreateRollbackPlanReq body) {
+        RequestContext ctx = RequestContext.from(req);
+        RoleGuard.requireAny(ctx, RoleGuard.TENANT_ADMIN, RoleGuard.WORKSPACE_ADMIN, RoleGuard.DW_DEVELOPER);
+        RoleGuard.requireSingleWorkspaceBoundary(workspaceId);
+        return service.createRollbackPlan(ctx, workspaceId,
+                body.modelTableId(), body.targetModelVersionNo(), body.environmentId(), body.reason());
+    }
+
+    @PostMapping("/publish/plans/{id}/continue")
+    public PublishPlanView createContinuationPlan(HttpServletRequest req, @PathVariable long id) {
+        RequestContext ctx = RequestContext.from(req);
+        RoleGuard.requireAny(ctx, RoleGuard.TENANT_ADMIN, RoleGuard.WORKSPACE_ADMIN, RoleGuard.DW_DEVELOPER);
+        return service.createContinuationPlan(ctx, id);
     }
 
     @PostMapping("/publish/plans/batch")

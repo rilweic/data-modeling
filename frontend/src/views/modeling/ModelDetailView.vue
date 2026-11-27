@@ -53,6 +53,14 @@ const wizardState = reactive({
 const ddlSql = ref('')
 const ddlLoading = ref(false)
 const advancingEnvId = ref<number | null>(null)
+const rollbackDialog = reactive({
+  visible: false,
+  submitting: false,
+  targetVersionNo: 0,
+  environmentId: null as number | null,
+  reason: '',
+  candidateEnvs: [] as Array<{ env: EnvironmentView; deployedVersionNo: number }>,
+})
 
 const latestVersion = computed(() => versions.value[0] ?? null)
 
@@ -297,6 +305,49 @@ async function advanceMetadata(env: EnvironmentView, deployedVerNo: number) {
     ElMessage.error(e.message)
   } finally {
     advancingEnvId.value = null
+  }
+}
+
+function rollbackCandidatesForVersion(versionNo: number) {
+  return envMappingRows.value
+    .filter((row) => {
+      if (!row.mapping || !row.dep || row.dep.deployedVersionNo <= versionNo) return false
+      const isControlled = row.env.controlMode !== 'DIRECT' || row.env.envCode.toUpperCase() === 'PROD'
+      return isControlled ? perms.canManageWorkspaceConfig.value : perms.canManageModels.value
+    })
+    .map((row) => ({ env: row.env, deployedVersionNo: row.dep!.deployedVersionNo }))
+}
+
+function openRollbackDialog(versionNo: number) {
+  const candidates = rollbackCandidatesForVersion(versionNo)
+  if (!candidates.length) {
+    ElMessage.warning('当前没有部署版本高于该快照且具备操作权限的环境')
+    return
+  }
+  rollbackDialog.targetVersionNo = versionNo
+  rollbackDialog.candidateEnvs = candidates
+  rollbackDialog.environmentId = candidates[0].env.id
+  rollbackDialog.reason = ''
+  rollbackDialog.visible = true
+}
+
+async function submitRollbackPlan() {
+  if (!table.value || !rollbackDialog.environmentId) return
+  rollbackDialog.submitting = true
+  try {
+    const plan = await publishApi.createRollbackPlan({
+      modelTableId: table.value.id,
+      targetModelVersionNo: rollbackDialog.targetVersionNo,
+      environmentId: rollbackDialog.environmentId,
+      reason: rollbackDialog.reason.trim() || undefined,
+    })
+    rollbackDialog.visible = false
+    ElMessage.success(`已生成回滚发布单 #${plan.id}（目标 v${plan.modelVersionNo}，状态：${plan.status}）`)
+    router.push('/publish')
+  } catch (e: any) {
+    ElMessage.error(e.message)
+  } finally {
+    rollbackDialog.submitting = false
   }
 }
 
@@ -549,7 +600,18 @@ onMounted(load)
               <div class="version-card">
                 <div class="version-head">
                   <span><strong>{{ v.cnName }}</strong> <code>{{ v.tableName }}</code></span>
-                  <span class="hash-pill">Schema Hash: <code>{{ v.canonicalSchemaHash.slice(0, 16) }}...</code></span>
+                  <div style="display: flex; align-items: center; gap: 10px">
+                    <span class="hash-pill">Schema Hash: <code>{{ v.canonicalSchemaHash.slice(0, 16) }}...</code></span>
+                    <el-button
+                      v-if="rollbackCandidatesForVersion(v.versionNo).length > 0"
+                      size="small"
+                      type="warning"
+                      plain
+                      @click="openRollbackDialog(v.versionNo)"
+                    >
+                      回滚至此版本
+                    </el-button>
+                  </div>
                 </div>
                 <div class="version-cols">
                   <el-tag v-for="c in v.columns" :key="c.colName" effect="light" size="small">
@@ -562,6 +624,43 @@ onMounted(load)
         </el-tab-pane>
       </el-tabs>
     </template>
+
+    <el-dialog v-model="rollbackDialog.visible" title="生成显式回滚发布单" width="480px" destroy-on-close>
+      <el-alert
+        type="warning"
+        show-icon
+        :closable="false"
+        style="margin-bottom: 14px"
+        :title="`将基于线上实时结构与不可变快照 v${rollbackDialog.targetVersionNo} 计算回滚 DDL`"
+        description="系统会生成 plan_type = ROLLBACK 的显式回滚发布单，走与常规物化完全一致的审批门禁、导出与核验闭环。"
+      />
+      <el-form label-width="96px">
+        <el-form-item label="目标环境">
+          <el-select v-model="rollbackDialog.environmentId" style="width: 100%">
+            <el-option
+              v-for="item in rollbackDialog.candidateEnvs"
+              :key="item.env.id"
+              :label="`${item.env.envCode}（当前已部署 v${item.deployedVersionNo} → 回滚至 v${rollbackDialog.targetVersionNo}）`"
+              :value="item.env.id"
+            />
+          </el-select>
+        </el-form-item>
+        <el-form-item label="回滚原因">
+          <el-input
+            v-model="rollbackDialog.reason"
+            type="textarea"
+            :rows="2"
+            placeholder="选填，如：新版本索引变更引起查询抖动，回滚至 v1 基线"
+          />
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="rollbackDialog.visible = false">取消</el-button>
+        <el-button type="warning" :loading="rollbackDialog.submitting" @click="submitRollbackPlan">
+          生成回滚发布单
+        </el-button>
+      </template>
+    </el-dialog>
 
     <MaterializeWizardDialog
       v-model="wizardState.visible"

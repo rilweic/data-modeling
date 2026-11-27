@@ -155,6 +155,8 @@ export interface PublishStatementView {
 
 export interface PublishPlanView {
   id: number
+  planType?: string
+  parentPlanId?: number | null
   modelTableId: number
   tableName: string
   modelVersionNo: number
@@ -466,6 +468,15 @@ export const publishApi = {
   listPlans: () => req<PublishPlanView[]>('/api/v1/publish/plans'),
   createPlan: (payload: { modelTableId: number; modelVersionNo: number; environmentId: number }) =>
     req<PublishPlanView>('/api/v1/publish/plans', { method: 'POST', body: JSON.stringify(payload) }),
+  createRollbackPlan: (payload: {
+    modelTableId: number
+    targetModelVersionNo: number
+    environmentId: number
+    reason?: string
+  }) =>
+    req<PublishPlanView>('/api/v1/publish/plans/rollback', { method: 'POST', body: JSON.stringify(payload) }),
+  createContinuationPlan: (parentPlanId: number) =>
+    req<PublishPlanView>(`/api/v1/publish/plans/${parentPlanId}/continue`, { method: 'POST' }),
   createPlansBatch: (payload: {
     environmentId: number
     items: Array<{ modelTableId: number; modelVersionNo?: number | null }>

@@ -30,10 +30,12 @@ import com.datamodeling.publish.mapper.PubEnvDeploymentMapper;
 import com.datamodeling.publish.mapper.PubLiveSnapshotMapper;
 import com.datamodeling.publish.mapper.PubPublishPlanMapper;
 import com.datamodeling.publish.mapper.PubPublishStatementMapper;
+import com.datamodeling.publish.mapper.PubTargetLockMapper;
 import com.datamodeling.publish.model.entity.AudComplianceReportEntity;
 import com.datamodeling.publish.model.entity.PubBatchEntity;
 import com.datamodeling.publish.model.entity.PubLiveSnapshotEntity;
 import com.datamodeling.publish.model.entity.PubPublishPlanEntity;
+import com.datamodeling.publish.model.entity.PubPublishStatementEntity;
 import com.datamodeling.publish.service.PublishAndAuditService.BatchPlanItemInput;
 import com.datamodeling.publish.service.PublishAndAuditService.PublishPlanView;
 import com.datamodeling.standards.service.DataElementService;
@@ -143,6 +145,7 @@ class PublishAndComplianceRegressionTest {
         PubPublishStatementMapper publishStatementMapper = mock(PubPublishStatementMapper.class);
         PubLiveSnapshotMapper liveSnapshotMapper = mock(PubLiveSnapshotMapper.class);
         PubEnvDeploymentMapper envDeploymentMapper = mock(PubEnvDeploymentMapper.class);
+        PubTargetLockMapper targetLockMapper = mock(PubTargetLockMapper.class);
         ModelingService modelingService = mock(ModelingService.class);
         EnvironmentService envService = mock(EnvironmentService.class);
         GovernanceAndUserService governanceService = mock(GovernanceAndUserService.class);
@@ -153,7 +156,7 @@ class PublishAndComplianceRegressionTest {
 
         PublishAndAuditService service = new PublishAndAuditService(
                 batchMapper, publishPlanMapper, publishStatementMapper, liveSnapshotMapper, envDeploymentMapper,
-                modelingService, envService, governanceService, new Mysql8Dialect(), introspector,
+                targetLockMapper, modelingService, envService, governanceService, new Mysql8Dialect(), introspector,
                 deploymentPointerService, auditWriter, new ObjectMapper(), txManager) {
             @Override
             public PublishPlanView exportPlan(RequestContext ctx, long planId) {
@@ -225,5 +228,192 @@ class PublishAndComplianceRegressionTest {
         assertThat(out.errors().get(0)).contains("模拟立即导出失败");
         verify(txManager).rollback(any());
         verify(batchMapper).deleteById(500L);
+    }
+
+    @Test
+    void createRollbackPlanEnforcesDownwardVersionAndCreatesRollbackPlan() {
+        PubBatchMapper batchMapper = mock(PubBatchMapper.class);
+        PubPublishPlanMapper publishPlanMapper = mock(PubPublishPlanMapper.class);
+        PubPublishStatementMapper publishStatementMapper = mock(PubPublishStatementMapper.class);
+        PubLiveSnapshotMapper liveSnapshotMapper = mock(PubLiveSnapshotMapper.class);
+        PubEnvDeploymentMapper envDeploymentMapper = mock(PubEnvDeploymentMapper.class);
+        PubTargetLockMapper targetLockMapper = mock(PubTargetLockMapper.class);
+        ModelingService modelingService = mock(ModelingService.class);
+        EnvironmentService envService = mock(EnvironmentService.class);
+        GovernanceAndUserService governanceService = mock(GovernanceAndUserService.class);
+        Mysql8JdbcIntrospector introspector = mock(Mysql8JdbcIntrospector.class);
+        DeploymentPointerService deploymentPointerService = mock(DeploymentPointerService.class);
+        AuditAndOutboxWriter auditWriter = mock(AuditAndOutboxWriter.class);
+        PlatformTransactionManager txManager = mock(PlatformTransactionManager.class);
+
+        PublishAndAuditService service = new PublishAndAuditService(
+                batchMapper, publishPlanMapper, publishStatementMapper, liveSnapshotMapper, envDeploymentMapper,
+                targetLockMapper, modelingService, envService, governanceService, new Mysql8Dialect(), introspector,
+                deploymentPointerService, auditWriter, new ObjectMapper(), txManager);
+
+        RequestContext ctx = new RequestContext(1L, "admin", RoleGuard.TENANT_ADMIN);
+        when(envService.getEnvironment(1L, 2L)).thenReturn(
+                new EnvironmentView(2L, 1L, "PROD", "生产", 2, EnvironmentService.MODE_CONTROLLED_EXPORT_ONLY, "BLOCK_EXPORT_ONLY", null));
+        when(deploymentPointerService.load(1L, 10L, 2L)).thenReturn(
+                new EnvDeploymentState(2L, 2, "hash-v2", 1, 3));
+
+        // 1. Reject rollback to current or newer version
+        org.junit.jupiter.api.Assertions.assertThrows(DomainException.class,
+                () -> service.createRollbackPlan(ctx, 1L, 10L, 2, 2L, "same version"));
+
+        // 2. Reject DW_DEVELOPER on PROD rollback
+        RequestContext devCtx = new RequestContext(1L, "dev", RoleGuard.DW_DEVELOPER);
+        org.junit.jupiter.api.Assertions.assertThrows(DomainException.class,
+                () -> service.createRollbackPlan(devCtx, 1L, 10L, 1, 2L, "no perm"));
+
+        // 3. Valid rollback v2 -> v1 generates ROLLBACK plan with DROP COLUMN extra_col
+        ModelColumnInput idCol = new ModelColumnInput(1, "id", "主键", "bigint", null, null,
+                false, false, true, false, "NONE", null, false, "", "主键", null, null, null, "");
+        ModelVersionSnapshot ver1 = new ModelVersionSnapshot(
+                101L, 10L, 1, "DDL_CHANGE", null, 1L, "MYSQL",
+                "dw_test", "dwd_t1", "测试表", "NORMAL", "", "", "hash-v1",
+                "admin", LocalDateTime.now(), List.of(idCol));
+        when(modelingService.getVersion(1L, 10L, 1)).thenReturn(ver1);
+        when(modelingService.findTableIdentity(1L, 1L, 10L)).thenReturn(new ModelTableIdentity(10L, 1L, "MYSQL", "dw_test", "dwd_t1"));
+        CanonicalTableSchema v1Schema = new CanonicalTableSchema("dwd_t1", "InnoDB", "utf8mb4", "utf8mb4_0900_ai_ci", "",
+                List.of(new CanonicalTableSchema.CanonicalColumn(
+                        "id", "bigint", false, false, CanonicalTableSchema.DefaultKind.NONE, null,
+                        false, false, null, null, "主键", 1)),
+                List.of("id"), List.of(), null, null);
+        CanonicalTableSchema liveV2Schema = new CanonicalTableSchema("dwd_t1", "InnoDB", "utf8mb4", "utf8mb4_0900_ai_ci", "",
+                List.of(
+                        new CanonicalTableSchema.CanonicalColumn(
+                                "id", "bigint", false, false, CanonicalTableSchema.DefaultKind.NONE, null,
+                                false, false, null, null, "主键", 1),
+                        new CanonicalTableSchema.CanonicalColumn(
+                                "extra_col", "varchar(64)", false, true, CanonicalTableSchema.DefaultKind.NONE, null,
+                                false, false, null, null, "", 2)),
+                List.of("id"), List.of(), null, null);
+        when(modelingService.toCanonicalSchema(eq("dwd_t1"), anyString(), any(), any())).thenReturn(v1Schema);
+        when(envService.listDbMappings(1L, 1L)).thenReturn(List.of(
+                new DbMappingView(1L, 2L, "PROD", "MYSQL", "dw_test", 2L, "prod-ds", "phys_prod", 1)));
+        when(envService.loadDatasourceSecret(1L, 1L, 2L)).thenReturn(
+                new DatasourceWithSecret(2L, 20L, "MYSQL", CaseSensitivityMode.CASE_SENSITIVE, "127.0.0.1", 3306, "ro", "pw"));
+        when(envService.getApprovalConfig(1L, 1L)).thenReturn(new ApprovalConfigView(false, false, true, false));
+        when(targetLockMapper.selectCount(any())).thenReturn(0L);
+        when(introspector.introspectTable("127.0.0.1", 3306, "ro", "pw", "phys_prod", "dwd_t1", CaseSensitivityMode.CASE_SENSITIVE))
+                .thenReturn(new IntrospectResult(IntrospectState.EXISTS, liveV2Schema, "hash-v2", null, List.of()));
+
+        doAnswer(inv -> { ((PubBatchEntity) inv.getArgument(0)).setId(700L); return 1; }).when(batchMapper).insert(any(PubBatchEntity.class));
+        doAnswer(inv -> { ((PubLiveSnapshotEntity) inv.getArgument(0)).setId(701L); return 1; }).when(liveSnapshotMapper).insert(any(PubLiveSnapshotEntity.class));
+        AtomicReference<PubPublishPlanEntity> inserted = new AtomicReference<>();
+        doAnswer(inv -> {
+            PubPublishPlanEntity p = inv.getArgument(0);
+            p.setId(702L);
+            inserted.set(p);
+            return 1;
+        }).when(publishPlanMapper).insert(any(PubPublishPlanEntity.class));
+        List<PubPublishStatementEntity> stmts = new java.util.ArrayList<>();
+        doAnswer(inv -> { stmts.add(inv.getArgument(0)); return 1; }).when(publishStatementMapper).insert(any(PubPublishStatementEntity.class));
+        when(publishPlanMapper.selectOne(any())).thenAnswer(inv -> inserted.get());
+        when(publishStatementMapper.selectList(any())).thenAnswer(inv -> stmts);
+
+        PublishPlanView rollbackPlan = service.createRollbackPlan(ctx, 1L, 10L, 1, 2L, "回滚异常变更");
+        assertThat(rollbackPlan.planType()).isEqualTo("ROLLBACK");
+        assertThat(rollbackPlan.modelVersionNo()).isEqualTo(1);
+        assertThat(rollbackPlan.status()).isEqualTo("PENDING_APPROVAL");
+        assertThat(stmts).hasSize(1);
+        assertThat(stmts.get(0).getDdlSql()).contains("DROP COLUMN `extra_col`");
+    }
+
+    @Test
+    void createContinuationPlanBlocksWhileQuarantinedAndPlansRemainingDeltaWhenCleared() {
+        PubBatchMapper batchMapper = mock(PubBatchMapper.class);
+        PubPublishPlanMapper publishPlanMapper = mock(PubPublishPlanMapper.class);
+        PubPublishStatementMapper publishStatementMapper = mock(PubPublishStatementMapper.class);
+        PubLiveSnapshotMapper liveSnapshotMapper = mock(PubLiveSnapshotMapper.class);
+        PubEnvDeploymentMapper envDeploymentMapper = mock(PubEnvDeploymentMapper.class);
+        PubTargetLockMapper targetLockMapper = mock(PubTargetLockMapper.class);
+        ModelingService modelingService = mock(ModelingService.class);
+        EnvironmentService envService = mock(EnvironmentService.class);
+        GovernanceAndUserService governanceService = mock(GovernanceAndUserService.class);
+        Mysql8JdbcIntrospector introspector = mock(Mysql8JdbcIntrospector.class);
+        DeploymentPointerService deploymentPointerService = mock(DeploymentPointerService.class);
+        AuditAndOutboxWriter auditWriter = mock(AuditAndOutboxWriter.class);
+        PlatformTransactionManager txManager = mock(PlatformTransactionManager.class);
+
+        PublishAndAuditService service = new PublishAndAuditService(
+                batchMapper, publishPlanMapper, publishStatementMapper, liveSnapshotMapper, envDeploymentMapper,
+                targetLockMapper, modelingService, envService, governanceService, new Mysql8Dialect(), introspector,
+                deploymentPointerService, auditWriter, new ObjectMapper(), txManager);
+
+        RequestContext ctx = new RequestContext(1L, "admin", RoleGuard.TENANT_ADMIN);
+        PubPublishPlanEntity parent = new PubPublishPlanEntity();
+        parent.setId(800L);
+        parent.setTenantId(1L);
+        parent.setWorkspaceId(1L);
+        parent.setPlanType("NORMAL");
+        parent.setModelTableId(10L);
+        parent.setModelVersionNo(2);
+        parent.setEnvironmentId(1L);
+        parent.setPhysicalInstanceId(20L);
+        parent.setDatasourceId(2L);
+        parent.setCanonicalTargetKey("phys_dev.dwd_t1");
+        parent.setExecMode("DIRECT_EXEC");
+        parent.setStatus("PARTIAL_FAILED");
+
+        when(envService.getEnvironment(1L, 1L)).thenReturn(
+                new EnvironmentView(1L, 1L, "DEV", "开发", 1, EnvironmentService.MODE_DIRECT, "WARN", null));
+        when(publishPlanMapper.selectOne(any())).thenReturn(parent);
+
+        // 1. Blocked if target lock / quarantine still exists
+        when(targetLockMapper.selectCount(any())).thenReturn(1L);
+        org.junit.jupiter.api.Assertions.assertThrows(DomainException.class,
+                () -> service.createContinuationPlan(ctx, 800L));
+
+        // 2. Once cleared, re-introspects live (col_a already added; only col_b remains)
+        when(targetLockMapper.selectCount(any())).thenReturn(0L);
+        ModelVersionSnapshot ver2 = new ModelVersionSnapshot(
+                102L, 10L, 2, "DDL_CHANGE", null, 1L, "MYSQL",
+                "dw_test", "dwd_t1", "测试表", "NORMAL", "", "", "hash-v2",
+                "admin", LocalDateTime.now(), List.of());
+        when(modelingService.getVersion(1L, 10L, 2)).thenReturn(ver2);
+        when(modelingService.findTableIdentity(1L, 1L, 10L)).thenReturn(new ModelTableIdentity(10L, 1L, "MYSQL", "dw_test", "dwd_t1"));
+        CanonicalTableSchema livePartial = new CanonicalTableSchema("dwd_t1", "InnoDB", "utf8mb4", "utf8mb4_0900_ai_ci", "",
+                List.of(
+                        new CanonicalTableSchema.CanonicalColumn("id", "bigint", false, false, CanonicalTableSchema.DefaultKind.NONE, null, false, false, null, null, "", 1),
+                        new CanonicalTableSchema.CanonicalColumn("col_a", "varchar(32)", false, true, CanonicalTableSchema.DefaultKind.NONE, null, false, false, null, null, "", 2)),
+                List.of("id"), List.of(), null, null);
+        CanonicalTableSchema targetV2 = new CanonicalTableSchema("dwd_t1", "InnoDB", "utf8mb4", "utf8mb4_0900_ai_ci", "",
+                List.of(
+                        new CanonicalTableSchema.CanonicalColumn("id", "bigint", false, false, CanonicalTableSchema.DefaultKind.NONE, null, false, false, null, null, "", 1),
+                        new CanonicalTableSchema.CanonicalColumn("col_a", "varchar(32)", false, true, CanonicalTableSchema.DefaultKind.NONE, null, false, false, null, null, "", 2),
+                        new CanonicalTableSchema.CanonicalColumn("col_b", "varchar(32)", false, true, CanonicalTableSchema.DefaultKind.NONE, null, false, false, null, null, "", 3)),
+                List.of("id"), List.of(), null, null);
+        when(modelingService.toCanonicalSchema(eq("dwd_t1"), anyString(), any(), any())).thenReturn(targetV2);
+        when(envService.listDbMappings(1L, 1L)).thenReturn(List.of(
+                new DbMappingView(1L, 1L, "DEV", "MYSQL", "dw_test", 2L, "dev-ds", "phys_dev", 1)));
+        when(envService.loadDatasourceSecret(1L, 1L, 2L)).thenReturn(
+                new DatasourceWithSecret(2L, 20L, "MYSQL", CaseSensitivityMode.CASE_SENSITIVE, "127.0.0.1", 3306, "ro", "pw"));
+        when(envService.getApprovalConfig(1L, 1L)).thenReturn(new ApprovalConfigView(false, false, false, false));
+        when(introspector.introspectTable("127.0.0.1", 3306, "ro", "pw", "phys_dev", "dwd_t1", CaseSensitivityMode.CASE_SENSITIVE))
+                .thenReturn(new IntrospectResult(IntrospectState.EXISTS, livePartial, "hash-partial", null, List.of()));
+
+        doAnswer(inv -> { ((PubBatchEntity) inv.getArgument(0)).setId(801L); return 1; }).when(batchMapper).insert(any(PubBatchEntity.class));
+        doAnswer(inv -> { ((PubLiveSnapshotEntity) inv.getArgument(0)).setId(802L); return 1; }).when(liveSnapshotMapper).insert(any(PubLiveSnapshotEntity.class));
+        AtomicReference<PubPublishPlanEntity> contPlan = new AtomicReference<>();
+        doAnswer(inv -> {
+            PubPublishPlanEntity p = inv.getArgument(0);
+            p.setId(803L);
+            contPlan.set(p);
+            return 1;
+        }).when(publishPlanMapper).insert(any(PubPublishPlanEntity.class));
+        List<PubPublishStatementEntity> stmts = new java.util.ArrayList<>();
+        doAnswer(inv -> { stmts.add(inv.getArgument(0)); return 1; }).when(publishStatementMapper).insert(any(PubPublishStatementEntity.class));
+        when(publishPlanMapper.selectOne(any())).thenAnswer(inv -> contPlan.get() != null ? contPlan.get() : parent);
+        when(publishStatementMapper.selectList(any())).thenAnswer(inv -> stmts);
+
+        PublishPlanView continued = service.createContinuationPlan(ctx, 800L);
+        assertThat(continued.id()).isEqualTo(803L);
+        assertThat(continued.parentPlanId()).isEqualTo(800L);
+        assertThat(continued.planType()).isEqualTo("NORMAL");
+        assertThat(stmts).hasSize(1);
+        assertThat(stmts.get(0).getDdlSql()).contains("ADD COLUMN `col_b`");
+        assertThat(stmts.get(0).getDdlSql()).doesNotContain("col_a");
     }
 }
