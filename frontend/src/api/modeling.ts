@@ -415,6 +415,15 @@ export const modelingApi = {
 
 export const publishApi = {
   listDeployments: () => req<EnvDeploymentView[]>('/api/v1/publish/deployments'),
+  advanceMetadataOnlyDeployment: (payload: {
+    modelTableId: number
+    modelVersionNo: number
+    environmentId: number
+  }) =>
+    req<EnvDeploymentView>('/api/v1/publish/deployments/metadata-advance', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
   previewMaterialize: (payload: {
     environmentId: number
     items: Array<{ modelTableId: number; modelVersionNo?: number | null }>

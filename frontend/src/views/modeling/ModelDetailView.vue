@@ -52,6 +52,7 @@ const wizardState = reactive({
 
 const ddlSql = ref('')
 const ddlLoading = ref(false)
+const advancingEnvId = ref<number | null>(null)
 
 const latestVersion = computed(() => versions.value[0] ?? null)
 
@@ -123,6 +124,7 @@ const boundCount = computed(() => currentColumns.value.filter((c) => c.dataEleme
 const envMappingRows = computed(() => {
   if (!table.value) return []
   const logicalDb = currentMeta.value.logicalDbName
+  const latest = latestVersion.value
   return environments.value.map((env) => {
     const mapping = dbMappings.value.find(
       (m) => m.environmentId === env.id && m.logicalDbName === logicalDb
@@ -130,12 +132,26 @@ const envMappingRows = computed(() => {
     const dep = deployments.value.find(
       (d) => d.modelTableId === table.value!.id && d.environmentId === env.id
     )
+    const deployedSnap = dep ? versions.value.find((v) => v.versionNo === dep.deployedVersionNo) : null
+    const isControlled = env.controlMode !== 'DIRECT' || env.envCode.toUpperCase() === 'PROD'
+    const canOperateEnv = isControlled ? perms.canManageWorkspaceConfig.value : perms.canManageModels.value
+    const canMetadataAdvance = Boolean(
+      canOperateEnv &&
+        mapping &&
+        dep &&
+        latest &&
+        latest.changeType === 'METADATA_ONLY' &&
+        latest.versionNo > dep.deployedVersionNo &&
+        deployedSnap &&
+        deployedSnap.canonicalSchemaHash === latest.canonicalSchemaHash
+    )
     return {
       env,
       mapping,
       dep,
       physicalFullName: mapping ? `${mapping.physicalSchema}.${table.value!.tableName}` : null,
       outdated: dep != null && table.value!.latestPublishedVersion > dep.deployedVersionNo,
+      canMetadataAdvance,
     }
   })
 })
@@ -247,6 +263,34 @@ function goPublish(envId?: number) {
   wizardState.initialTableIds = [table.value.id]
   wizardState.initialCustomVersions = { [table.value.id]: table.value.latestPublishedVersion || 1 }
   wizardState.visible = true
+}
+
+async function advanceMetadata(env: EnvironmentView, deployedVerNo: number) {
+  if (!table.value || !latestVersion.value) return
+  const targetVer = latestVersion.value.versionNo
+  try {
+    await ElMessageBox.confirm(
+      `确认将环境「${env.envCode}」已部署基线由 v${deployedVerNo} 免 DDL 推进至纯元数据版本 v${targetVer}？该操作会校验物理指纹一致并记录审计日志。`,
+      '同步元数据基线',
+      { type: 'info', confirmButtonText: '确认推进', cancelButtonText: '取消' }
+    )
+  } catch {
+    return
+  }
+  advancingEnvId.value = env.id
+  try {
+    const res = await publishApi.advanceMetadataOnlyDeployment({
+      modelTableId: table.value.id,
+      modelVersionNo: targetVer,
+      environmentId: env.id,
+    })
+    ElMessage.success(`环境 ${env.envCode} 已免 DDL 同步至 v${res.deployedVersionNo}（revision #${res.deploymentRevision}）`)
+    await load()
+  } catch (e: any) {
+    ElMessage.error(e.message)
+  } finally {
+    advancingEnvId.value = null
+  }
 }
 
 function goAudit(envId?: number) {
@@ -417,9 +461,18 @@ onMounted(load)
             <el-table-column label="最近部署时间" width="160">
               <template #default="{ row }">{{ formatTime(row.dep?.deployedAt) }}</template>
             </el-table-column>
-            <el-table-column label="操作" width="160" fixed="right">
+            <el-table-column label="操作" width="240" fixed="right">
               <template #default="{ row }">
                 <template v-if="row.mapping && table.latestPublishedVersion > 0">
+                  <el-button
+                    v-if="row.canMetadataAdvance && row.dep"
+                    link
+                    type="success"
+                    :loading="advancingEnvId === row.env.id"
+                    @click="advanceMetadata(row.env, row.dep.deployedVersionNo)"
+                  >
+                    同步元数据基线
+                  </el-button>
                   <el-button
                     v-if="perms.canManageModels.value"
                     link
