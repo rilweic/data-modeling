@@ -17,9 +17,14 @@ import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.util.Collection;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 
 @Service
 public class WordRootAndClassificationService {
@@ -151,6 +156,30 @@ public class WordRootAndClassificationService {
                 .eq(StdClassificationEntity::getId, classificationId)
                 .last("LIMIT 1"));
         return (entity == null || entity.getSecurityLevel() == null) ? 0 : entity.getSecurityLevel();
+    }
+
+    public Map<Long, Integer> findSecurityLevels(long tenantId, Collection<Long> classificationIds) {
+        if (classificationIds == null || classificationIds.isEmpty()) {
+            return Map.of();
+        }
+        Set<Long> uniqueIds = new HashSet<>();
+        for (Long id : classificationIds) {
+            if (id != null) {
+                uniqueIds.add(id);
+            }
+        }
+        if (uniqueIds.isEmpty()) {
+            return Map.of();
+        }
+        List<StdClassificationEntity> list = classificationMapper.selectList(Wrappers.<StdClassificationEntity>lambdaQuery()
+                .select(StdClassificationEntity::getId, StdClassificationEntity::getSecurityLevel)
+                .eq(StdClassificationEntity::getTenantId, tenantId)
+                .in(StdClassificationEntity::getId, uniqueIds));
+        Map<Long, Integer> result = new HashMap<>(list.size());
+        for (StdClassificationEntity e : list) {
+            result.put(e.getId(), e.getSecurityLevel() == null ? 0 : e.getSecurityLevel());
+        }
+        return result;
     }
 
     @Transactional

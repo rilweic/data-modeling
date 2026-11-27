@@ -22,9 +22,14 @@ import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.util.Collection;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 
 @Service
 public class DataElementService {
@@ -112,6 +117,24 @@ public class DataElementService {
                 .eq(StdDataElementEntity::getId, dataElementId)
                 .last("LIMIT 1"));
         return entity == null ? null : entity.getLatestVersion();
+    }
+
+    public Map<Long, Integer> findLatestVersions(long tenantId, Collection<Long> dataElementIds) {
+        if (dataElementIds == null || dataElementIds.isEmpty()) {
+            return Map.of();
+        }
+        Set<Long> uniqueIds = new HashSet<>(dataElementIds);
+        List<StdDataElementEntity> list = dataElementMapper.selectList(Wrappers.<StdDataElementEntity>lambdaQuery()
+                .select(StdDataElementEntity::getId, StdDataElementEntity::getLatestVersion)
+                .eq(StdDataElementEntity::getTenantId, tenantId)
+                .in(StdDataElementEntity::getId, uniqueIds));
+        Map<Long, Integer> result = new HashMap<>(list.size());
+        for (StdDataElementEntity e : list) {
+            if (e.getLatestVersion() != null) {
+                result.put(e.getId(), e.getLatestVersion());
+            }
+        }
+        return result;
     }
 
     @Transactional

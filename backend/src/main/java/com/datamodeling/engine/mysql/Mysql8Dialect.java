@@ -168,10 +168,11 @@ public class Mysql8Dialect implements EngineDialect {
         for (CanonicalColumn targetCol : target.columns()) {
             if (!liveCols.containsKey(targetCol.normalizedName())) {
                 String sql = "ALTER TABLE " + qualifiedTable + " ADD COLUMN " + columnDefinition(targetCol) + ";";
-                DataRisk dataRisk = (!targetCol.nullable() && targetCol.defaultKind() == DefaultKind.NONE)
-                        ? DataRisk.BREAKING : DataRisk.NONE;
-                RuntimeImpact impact = (!targetCol.nullable() && targetCol.defaultKind() == DefaultKind.NONE)
-                        ? RuntimeImpact.MEDIUM : RuntimeImpact.LOW;
+                boolean nonNullWithoutDefault = !targetCol.nullable() && targetCol.defaultKind() == DefaultKind.NONE;
+                DataRisk dataRisk = nonNullWithoutDefault ? DataRisk.BREAKING : DataRisk.NONE;
+                RuntimeImpact impact = nonNullWithoutDefault
+                        ? (isLargeTable ? RuntimeImpact.HIGH_LOCK_OR_REBUILD : RuntimeImpact.MEDIUM)
+                        : RuntimeImpact.LOW;
                 statements.add(new DdlStatement(seq++, sql, dataRisk, impact,
                         "Add column " + targetCol.normalizedName()));
             }
@@ -433,7 +434,12 @@ public class Mysql8Dialect implements EngineDialect {
             sb.append(" DEFAULT '").append(escapeSqlString(col.defaultValue())).append("'");
         }
         if (col.onUpdateCurrentTimestamp()) {
-            sb.append(" ON UPDATE CURRENT_TIMESTAMP");
+            ParsedColumnType parsed = parseCanonicalType(col.canonicalType());
+            if (parsed.lengthVal() != null && parsed.lengthVal() > 0) {
+                sb.append(" ON UPDATE CURRENT_TIMESTAMP(").append(parsed.lengthVal()).append(")");
+            } else {
+                sb.append(" ON UPDATE CURRENT_TIMESTAMP");
+            }
         }
         if (col.dbComment() != null && !col.dbComment().isEmpty()) {
             sb.append(" COMMENT '").append(escapeSqlString(col.dbComment())).append("'");

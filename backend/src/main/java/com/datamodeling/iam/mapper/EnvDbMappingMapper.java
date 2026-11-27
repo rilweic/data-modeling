@@ -10,7 +10,8 @@ public interface EnvDbMappingMapper extends BaseMapper<EnvDbMappingEntity> {
 
     List<DbMappingJoinRow> listDbMappingViews(@Param("tenantId") long tenantId, @Param("workspaceId") long workspaceId);
 
-    int updateAndIncrementVersion(@Param("id") long id,
+    int updateAndIncrementVersion(@Param("tenantId") long tenantId,
+                                  @Param("id") long id,
                                   @Param("datasourceId") long datasourceId,
                                   @Param("physicalSchema") String physicalSchema,
                                   @Param("updatedBy") String updatedBy);

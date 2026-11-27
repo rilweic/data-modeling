@@ -26,7 +26,10 @@ import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 
 @Service
@@ -220,27 +223,49 @@ public class CodeSetService {
                 .eq(StdCodeSetVersionEntity::getTenantId, tenantId)
                 .eq(StdCodeSetVersionEntity::getCodeSetId, codeSetId)
                 .orderByDesc(StdCodeSetVersionEntity::getVersionNo));
-        return versions.stream().map(v -> {
-            List<CodeSetItemInput> items = codeSetItemMapper.selectList(Wrappers.<StdCodeSetItemEntity>lambdaQuery()
-                    .eq(StdCodeSetItemEntity::getTenantId, tenantId)
-                    .eq(StdCodeSetItemEntity::getCodeSetVersionId, v.getId())
-                    .orderByAsc(StdCodeSetItemEntity::getSortOrder)
-                    .orderByAsc(StdCodeSetItemEntity::getId))
-                    .stream()
-                    .map(i -> new CodeSetItemInput(i.getItemCode(), i.getItemLabel(), i.getSortOrder() == null ? 0 : i.getSortOrder()))
-                    .toList();
-            return new CodeSetVersionSnapshot(
-                    v.getId(), v.getCodeSetId(), v.getVersionNo(), v.getCode(), v.getName(),
-                    v.getChangeSummary(), v.getPublishedBy(), v.getPublishedAt(), items
-            );
-        }).toList();
+        if (versions.isEmpty()) {
+            return List.of();
+        }
+        List<Long> versionIds = versions.stream().map(StdCodeSetVersionEntity::getId).toList();
+        Map<Long, List<CodeSetItemInput>> itemsByVersion = new HashMap<>();
+        for (StdCodeSetItemEntity item : codeSetItemMapper.selectList(Wrappers.<StdCodeSetItemEntity>lambdaQuery()
+                .eq(StdCodeSetItemEntity::getTenantId, tenantId)
+                .in(StdCodeSetItemEntity::getCodeSetVersionId, versionIds)
+                .orderByAsc(StdCodeSetItemEntity::getSortOrder)
+                .orderByAsc(StdCodeSetItemEntity::getId))) {
+            itemsByVersion.computeIfAbsent(item.getCodeSetVersionId(), k -> new ArrayList<>())
+                    .add(new CodeSetItemInput(item.getItemCode(), item.getItemLabel(),
+                            item.getSortOrder() == null ? 0 : item.getSortOrder()));
+        }
+        return versions.stream().map(v -> new CodeSetVersionSnapshot(
+                v.getId(), v.getCodeSetId(), v.getVersionNo(), v.getCode(), v.getName(),
+                v.getChangeSummary(), v.getPublishedBy(), v.getPublishedAt(),
+                itemsByVersion.getOrDefault(v.getId(), List.of())
+        )).toList();
     }
 
     public CodeSetVersionSnapshot getVersion(long tenantId, long codeSetId, int versionNo) {
-        return listVersions(tenantId, codeSetId).stream()
-                .filter(v -> v.versionNo() == versionNo)
-                .findFirst()
-                .orElseThrow(() -> new DomainException(HttpStatus.NOT_FOUND, "CodeSet version not found"));
+        StdCodeSetVersionEntity v = codeSetVersionMapper.selectOne(Wrappers.<StdCodeSetVersionEntity>lambdaQuery()
+                .eq(StdCodeSetVersionEntity::getTenantId, tenantId)
+                .eq(StdCodeSetVersionEntity::getCodeSetId, codeSetId)
+                .eq(StdCodeSetVersionEntity::getVersionNo, versionNo)
+                .last("LIMIT 1"));
+        if (v == null) {
+            throw new DomainException(HttpStatus.NOT_FOUND, "CodeSet version not found");
+        }
+        List<CodeSetItemInput> items = codeSetItemMapper.selectList(Wrappers.<StdCodeSetItemEntity>lambdaQuery()
+                .eq(StdCodeSetItemEntity::getTenantId, tenantId)
+                .eq(StdCodeSetItemEntity::getCodeSetVersionId, v.getId())
+                .orderByAsc(StdCodeSetItemEntity::getSortOrder)
+                .orderByAsc(StdCodeSetItemEntity::getId))
+                .stream()
+                .map(i -> new CodeSetItemInput(i.getItemCode(), i.getItemLabel(),
+                        i.getSortOrder() == null ? 0 : i.getSortOrder()))
+                .toList();
+        return new CodeSetVersionSnapshot(
+                v.getId(), v.getCodeSetId(), v.getVersionNo(), v.getCode(), v.getName(),
+                v.getChangeSummary(), v.getPublishedBy(), v.getPublishedAt(), items
+        );
     }
 
     @Transactional

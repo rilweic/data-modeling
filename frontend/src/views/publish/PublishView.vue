@@ -150,13 +150,20 @@ function batchStatusMeta(batch: PublishBatchView): {
 
 function planStatusMeta(status: string): { label: string; type: 'success' | 'warning' | 'danger' | 'info' } {
   const map: Record<string, { label: string; type: 'success' | 'warning' | 'danger' | 'info' }> = {
+    DRAFT: { label: '草稿', type: 'info' },
+    PENDING_APPROVAL: { label: '待审批', type: 'warning' },
+    NEEDS_APPROVAL: { label: '待审批', type: 'warning' },
+    REJECTED: { label: '审批驳回', type: 'danger' },
     READY: { label: '待处理', type: 'warning' },
     EXPORTED: { label: '待核验', type: 'warning' },
+    PREFLIGHT_FAILED: { label: '预检未通过', type: 'danger' },
     EXECUTING: { label: '执行中', type: 'warning' },
     SUCCEEDED: { label: '直连成功', type: 'success' },
     VERIFIED_SUCCEEDED: { label: '核验通过', type: 'success' },
     VERIFY_FAILED: { label: '核验未通过', type: 'danger' },
+    PARTIAL_FAILED: { label: '部分失败', type: 'danger' },
     FAILED: { label: '执行失败', type: 'danger' },
+    EXECUTION_UNKNOWN: { label: '结果待确认', type: 'danger' },
     UNKNOWN: { label: '结果待确认', type: 'danger' },
     VERIFIED_STALE: { label: '已过期', type: 'info' },
     CANCELLED: { label: '已撤销', type: 'info' },
@@ -187,12 +194,17 @@ function outcomeTag(outcome: string): { label: string; type: 'success' | 'warnin
   return { label: '未通过', type: 'danger' }
 }
 
+function canVerifyInEnv(b: PublishBatchView) {
+  const isControlled = b.controlMode !== 'DIRECT' || b.envCode.toUpperCase() === 'PROD'
+  return isControlled ? perms.canManageWorkspaceConfig.value : perms.canManageModels.value
+}
+
 function canVerifyBatch(b: PublishBatchView) {
-  return b.plans.some((p) => p.status === 'EXPORTED' || p.status === 'VERIFY_FAILED')
+  return canVerifyInEnv(b) && b.plans.some((p) => p.status === 'EXPORTED' || p.status === 'VERIFY_FAILED')
 }
 
 function canCancelBatch(b: PublishBatchView) {
-  return b.plans.some((p) => ['READY', 'EXPORTED', 'VERIFY_FAILED'].includes(p.status))
+  return b.plans.some((p) => ['DRAFT', 'PENDING_APPROVAL', 'READY', 'VERIFY_FAILED'].includes(p.status))
 }
 
 function tableSummaryLabel(b: PublishBatchView): string {
@@ -568,10 +580,10 @@ onMounted(load)
               </el-table-column>
               <el-table-column label="单表操作" width="180" fixed="right">
                 <template #default="{ row }">
-                  <el-button link type="primary" size="small" @click="openBatchSql(batch, row)">查看 DDL</el-button>
                   <template v-if="perms.canManageModels.value">
+                    <el-button link type="primary" size="small" @click="openBatchSql(batch, row)">查看 DDL</el-button>
                     <el-button
-                      v-if="row.status === 'EXPORTED' || row.status === 'VERIFY_FAILED'"
+                      v-if="canVerifyInEnv(batch) && (row.status === 'EXPORTED' || row.status === 'VERIFY_FAILED')"
                       link
                       type="success"
                       size="small"
@@ -580,7 +592,7 @@ onMounted(load)
                       核验
                     </el-button>
                     <el-button
-                      v-if="['READY', 'EXPORTED', 'VERIFY_FAILED'].includes(row.status)"
+                      v-if="['DRAFT', 'PENDING_APPROVAL', 'READY', 'VERIFY_FAILED'].includes(row.status)"
                       link
                       type="danger"
                       size="small"
@@ -589,6 +601,7 @@ onMounted(load)
                       撤销
                     </el-button>
                   </template>
+                  <span v-else style="font-size: 12px; color: var(--el-text-color-secondary)">只读</span>
                 </template>
               </el-table-column>
             </el-table>
@@ -643,9 +656,9 @@ onMounted(load)
 
       <el-table-column label="操作" width="236" fixed="right">
         <template #default="{ row }">
-          <el-button link type="primary" @click="openBatchSql(row)">查看 SQL</el-button>
-          <el-button link type="primary" @click="downloadBatchSql(row)">下载</el-button>
           <template v-if="perms.canManageModels.value">
+            <el-button link type="primary" @click="openBatchSql(row)">查看 SQL</el-button>
+            <el-button link type="primary" @click="downloadBatchSql(row)">下载</el-button>
             <el-button
               v-if="canVerifyBatch(row)"
               link
@@ -665,6 +678,7 @@ onMounted(load)
               撤销
             </el-button>
           </template>
+          <span v-else style="font-size: 12px; color: var(--el-text-color-secondary)">只读</span>
         </template>
       </el-table-column>
 

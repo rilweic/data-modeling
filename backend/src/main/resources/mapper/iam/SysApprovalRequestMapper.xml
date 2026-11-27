@@ -36,4 +36,16 @@
           AND status = 'APPROVED'
     </update>
 
+    <update id="withdrawPendingApproval">
+        UPDATE sys_approval_request
+        SET status = 'CANCELLED',
+            approver_id = #{actorId},
+            decision_comment = #{comment},
+            decided_at = CURRENT_TIMESTAMP(3)
+        WHERE tenant_id = #{tenantId}
+          AND id = #{approvalId}
+          AND status = 'PENDING'
+          AND (workspace_id IS NULL OR workspace_id = #{workspaceId})
+    </update>
+
 </mapper>

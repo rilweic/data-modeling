@@ -206,6 +206,7 @@ public class EnvironmentService {
         String displayName = (envName == null || envName.isBlank()) ? normCode : envName.trim();
 
         Long dup = environmentMapper.selectCount(Wrappers.<EnvEnvironmentEntity>lambdaQuery()
+                .eq(EnvEnvironmentEntity::getTenantId, ctx.tenantId())
                 .eq(EnvEnvironmentEntity::getWorkspaceId, workspaceId)
                 .eq(EnvEnvironmentEntity::getEnvCode, normCode));
         if (dup != null && dup > 0L) {
@@ -402,7 +403,7 @@ public class EnvironmentService {
             entity.setUpdatedBy(ctx.actorId());
             dbMappingMapper.insert(entity);
         } else {
-            dbMappingMapper.updateAndIncrementVersion(existing.getId(), datasourceId, physicalSchema.trim(), ctx.actorId());
+            dbMappingMapper.updateAndIncrementVersion(ctx.tenantId(), existing.getId(), datasourceId, physicalSchema.trim(), ctx.actorId());
         }
         return listDbMappings(ctx.tenantId(), workspaceId).stream()
                 .filter(m -> m.environmentId() == environmentId && m.logicalDbName().equals(logicalDbName.trim()))

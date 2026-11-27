@@ -34,12 +34,16 @@ public class DeploymentPointerService {
         this.environmentService = environmentService;
     }
 
-    public EnvDeploymentState load(long tenantId, long modelTableId, long environmentId) {
-        PubEnvDeploymentEntity e = deploymentMapper.selectOne(Wrappers.<PubEnvDeploymentEntity>lambdaQuery()
+    public PubEnvDeploymentEntity loadRaw(long tenantId, long modelTableId, long environmentId) {
+        return deploymentMapper.selectOne(Wrappers.<PubEnvDeploymentEntity>lambdaQuery()
                 .eq(PubEnvDeploymentEntity::getTenantId, tenantId)
                 .eq(PubEnvDeploymentEntity::getModelTableId, modelTableId)
                 .eq(PubEnvDeploymentEntity::getEnvironmentId, environmentId)
                 .last("LIMIT 1"));
+    }
+
+    public EnvDeploymentState load(long tenantId, long modelTableId, long environmentId) {
+        PubEnvDeploymentEntity e = loadRaw(tenantId, modelTableId, environmentId);
         if (e == null) {
             return null;
         }

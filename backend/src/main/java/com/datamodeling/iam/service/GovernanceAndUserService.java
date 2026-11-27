@@ -125,18 +125,20 @@ public class GovernanceAndUserService {
         SysApprovalRequestEntity latest = approvalMapper.selectLatestForStandardForUpdate(
                 tenantId, resourceType, exactId, prefixLike);
 
-        if (latest == null || "CONSUMED".equalsIgnoreCase(latest.getStatus())) {
+        if (latest == null
+                || STATUS_CONSUMED.equalsIgnoreCase(latest.getStatus())
+                || STATUS_CANCELLED.equalsIgnoreCase(latest.getStatus())) {
             if (policyRequired) {
                 throw new DomainException(HttpStatus.FORBIDDEN,
                         "当前已开启数据标准发布审批门禁，" + resourceType + " #" + standardId + " 当前草稿版本尚未审批通过，禁止发布");
             }
             return;
         }
-        if ("PENDING".equalsIgnoreCase(latest.getStatus()) || "REJECTED".equalsIgnoreCase(latest.getStatus())) {
+        if (STATUS_PENDING.equalsIgnoreCase(latest.getStatus()) || STATUS_REJECTED.equalsIgnoreCase(latest.getStatus())) {
             throw new DomainException(HttpStatus.FORBIDDEN,
                     resourceType + " #" + standardId + " 存在未通过的审批单（状态：" + latest.getStatus() + "），禁止发布新版本");
         }
-        if ("APPROVED".equalsIgnoreCase(latest.getStatus())) {
+        if (STATUS_APPROVED.equalsIgnoreCase(latest.getStatus())) {
             if (!expectedFrozenKey.equals(latest.getResourceId())) {
                 throw new DomainException(HttpStatus.FORBIDDEN,
                         resourceType + " #" + standardId + " 草稿在审批通过后已发生变更（审批冻结版本不匹配），请重新发起审批后再发布");
@@ -151,6 +153,12 @@ public class GovernanceAndUserService {
         throw new DomainException(HttpStatus.FORBIDDEN,
                 resourceType + " #" + standardId + " 审批状态异常（" + latest.getStatus() + "），禁止发布");
     }
+
+    public static final String STATUS_PENDING = "PENDING";
+    public static final String STATUS_APPROVED = "APPROVED";
+    public static final String STATUS_REJECTED = "REJECTED";
+    public static final String STATUS_CONSUMED = "CONSUMED";
+    public static final String STATUS_CANCELLED = "CANCELLED";
 
     @Transactional
     public ApprovalView createApproval(RequestContext ctx, Long workspaceId, String resourceType, String resourceId, String title) {
@@ -175,7 +183,7 @@ public class GovernanceAndUserService {
         entity.setResourceType(normType);
         entity.setResourceId(effectiveResourceId);
         entity.setTitle(title);
-        entity.setStatus("PENDING");
+        entity.setStatus(STATUS_PENDING);
         entity.setRequesterId(ctx.actorId());
         approvalMapper.insert(entity);
 
@@ -203,7 +211,7 @@ public class GovernanceAndUserService {
         String resourceType = req.getResourceType();
         enforceApprovalDecisionRole(ctx, resourceType);
 
-        String nextStatus = approve ? "APPROVED" : "REJECTED";
+        String nextStatus = approve ? STATUS_APPROVED : STATUS_REJECTED;
         int updated = approvalMapper.decidePendingApproval(
                 ctx.tenantId(), RoleGuard.DEFAULT_WORKSPACE_ID, approvalId, nextStatus, ctx.actorId(), comment);
         if (updated == 0) {
@@ -215,8 +223,68 @@ public class GovernanceAndUserService {
             }
         }
         auditWriter.recordAudit(ctx.tenantId(), null, ctx.actorId(), "DECIDE_APPROVAL",
-                "APPROVAL", String.valueOf(approvalId), "PENDING", nextStatus, comment);
+                "APPROVAL", String.valueOf(approvalId), STATUS_PENDING, nextStatus, comment);
         return getApproval(ctx.tenantId(), approvalId);
+    }
+
+    @Transactional
+    public ApprovalView withdrawApproval(RequestContext ctx, long approvalId, String reason) {
+        SysApprovalRequestEntity req = approvalMapper.selectOne(Wrappers.<SysApprovalRequestEntity>lambdaQuery()
+                .eq(SysApprovalRequestEntity::getTenantId, ctx.tenantId())
+                .eq(SysApprovalRequestEntity::getId, approvalId)
+                .and(w -> w.isNull(SysApprovalRequestEntity::getWorkspaceId)
+                        .or()
+                        .eq(SysApprovalRequestEntity::getWorkspaceId, RoleGuard.DEFAULT_WORKSPACE_ID))
+                .last("LIMIT 1"));
+        if (req == null) {
+            throw new DomainException(HttpStatus.NOT_FOUND, "审批单不存在或不属于当前工作空间");
+        }
+        boolean isRequester = ctx.actorId() != null && ctx.actorId().equals(req.getRequesterId());
+        if (!isRequester) {
+            enforceApprovalDecisionRole(ctx, req.getResourceType());
+        }
+        String comment = (reason == null || reason.isBlank()) ? "申请人撤回审批" : reason.trim();
+        int updated = approvalMapper.withdrawPendingApproval(
+                ctx.tenantId(), RoleGuard.DEFAULT_WORKSPACE_ID, approvalId, ctx.actorId(), comment);
+        if (updated == 0) {
+            throw new DomainException(HttpStatus.CONFLICT, "审批单不存在或已非待审批状态，无法撤回");
+        }
+        for (ApprovalTargetBinder binder : targetBinders) {
+            if (binder.supports(req.getResourceType())) {
+                binder.onWithdrawn(ctx.tenantId(), RoleGuard.DEFAULT_WORKSPACE_ID, approvalId, ctx.actorId());
+            }
+        }
+        auditWriter.recordAudit(ctx.tenantId(), req.getWorkspaceId(), ctx.actorId(), "WITHDRAW_APPROVAL",
+                "APPROVAL", String.valueOf(approvalId), STATUS_PENDING, STATUS_CANCELLED, comment);
+        return getApproval(ctx.tenantId(), approvalId);
+    }
+
+    public void cancelPendingApprovalIfBound(RequestContext ctx, Long approvalId, String reason) {
+        if (approvalId == null) {
+            return;
+        }
+        SysApprovalRequestEntity req = approvalMapper.selectOne(Wrappers.<SysApprovalRequestEntity>lambdaQuery()
+                .eq(SysApprovalRequestEntity::getTenantId, ctx.tenantId())
+                .eq(SysApprovalRequestEntity::getId, approvalId)
+                .and(w -> w.isNull(SysApprovalRequestEntity::getWorkspaceId)
+                        .or()
+                        .eq(SysApprovalRequestEntity::getWorkspaceId, RoleGuard.DEFAULT_WORKSPACE_ID))
+                .last("LIMIT 1"));
+        if (req == null || !STATUS_PENDING.equals(req.getStatus())) {
+            return;
+        }
+        String comment = (reason == null || reason.isBlank()) ? "关联发布单已撤销" : reason.trim();
+        int updated = approvalMapper.withdrawPendingApproval(
+                ctx.tenantId(), RoleGuard.DEFAULT_WORKSPACE_ID, approvalId, ctx.actorId(), comment);
+        if (updated > 0) {
+            for (ApprovalTargetBinder binder : targetBinders) {
+                if (binder.supports(req.getResourceType())) {
+                    binder.onWithdrawn(ctx.tenantId(), RoleGuard.DEFAULT_WORKSPACE_ID, approvalId, ctx.actorId());
+                }
+            }
+            auditWriter.recordAudit(ctx.tenantId(), req.getWorkspaceId(), ctx.actorId(), "WITHDRAW_APPROVAL",
+                    "APPROVAL", String.valueOf(approvalId), STATUS_PENDING, STATUS_CANCELLED, comment);
+        }
     }
 
     private void enforceApprovalDecisionRole(RequestContext ctx, String resourceType) {

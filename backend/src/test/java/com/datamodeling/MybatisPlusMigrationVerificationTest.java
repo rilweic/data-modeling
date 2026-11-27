@@ -33,7 +33,9 @@ import com.datamodeling.standards.domain.StandardModels.CodeSetItemInput;
 import com.datamodeling.standards.service.CodeSetService;
 import com.datamodeling.standards.service.DataElementService;
 import com.datamodeling.standards.service.DataElementService.DataElementDraftCommand;
+import com.datamodeling.standards.service.StandardUpgradeService;
 import com.datamodeling.standards.service.WordRootAndClassificationService;
+import com.datamodeling.publish.service.DeploymentPointerService;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
@@ -58,9 +60,11 @@ class MybatisPlusMigrationVerificationTest {
     @Autowired private WordRootAndClassificationService wordRootService;
     @Autowired private CodeSetService codeSetService;
     @Autowired private DataElementService dataElementService;
+    @Autowired private StandardUpgradeService standardUpgradeService;
     @Autowired private ModelingService modelingService;
     @Autowired private ReverseAndRelationService relationService;
     @Autowired private PublishAndAuditService publishService;
+    @Autowired private DeploymentPointerService deploymentPointerService;
     @Autowired private ComplianceAuditService complianceAuditService;
     @Autowired private AutoExecuteService autoExecuteService;
     @Autowired private EnvDatasourceMapper datasourceMapper;
@@ -518,5 +522,223 @@ class MybatisPlusMigrationVerificationTest {
         assertThatThrownBy(() -> publishService.exportPlansBatch(admin, List.of(legacySucceeded.getId())))
                 .isInstanceOf(DomainException.class)
                 .hasMessageContaining("误删线上索引");
+    }
+
+    @Test
+    void specFixesVarcharUpgradeCommentChangeTypeMetadataAdvanceAndApprovalWithdrawalWorkEndToEnd() {
+        RequestContext admin = new RequestContext(1L, "spec-tester", RoleGuard.TENANT_ADMIN);
+
+        // 1. Embedded varchar(50) widens to varchar(128) cleanly on STRICT layer (id=2 DWD)
+        var deDraft = dataElementService.createDataElement(admin, "DE_SPEC_VC",
+                new DataElementDraftCommand(null, "渠道编码", "channel_code", "STRING", 50, null,
+                        true, null, null, null, null, "v1"));
+        dataElementService.publish(admin, deDraft.dataElementId());
+
+        ModelColumnInput pk = new ModelColumnInput(1, "id", "主键", "bigint", null, null,
+                false, false, true, false, "NONE", null, false, "", "主键", null, null, null, "");
+        ModelColumnInput vcCol = new ModelColumnInput(2, "channel_code", "渠道编码", "varchar(50)", 50, null,
+                false, true, false, false, "NONE", null, false, "", "旧列注释", deDraft.dataElementId(), 1, null, "");
+        var tbl = modelingService.createModelTable(admin, 1L, null, 2L,
+                "dw_spec", "dwd_spec_fix", "规格测试表", "FACT", "", "表注释", List.of(pk, vcCol));
+        var v1 = modelingService.publishVersion(admin, tbl.modelTableId());
+        assertThat(v1.versionNo()).isEqualTo(1);
+
+        // 1b. Widen DataElement v1(50) -> v2(128) and batchUpgrade -> updates physicalType to varchar(128) & publishes cleanly
+        dataElementService.saveDraft(admin, deDraft.dataElementId(),
+                new DataElementDraftCommand(null, "渠道编码", "channel_code", "STRING", 128, null,
+                        true, null, null, null, null, "widen"), deDraft.lockVersion());
+        dataElementService.publish(admin, deDraft.dataElementId());
+        standardUpgradeService.batchUpgrade(admin, deDraft.dataElementId(), List.of(tbl.modelTableId()));
+        var afterWiden = modelingService.getDraft(1L, tbl.modelTableId()).columns().get(1);
+        assertThat(afterWiden.physicalType()).isEqualTo("varchar(128)");
+        assertThat(afterWiden.lengthVal()).isEqualTo(128);
+        var v2 = modelingService.publishVersion(admin, tbl.modelTableId());
+        assertThat(v2.changeType()).isEqualTo("DDL_CHANGE");
+
+        // 2. Column dbComment-only edit MUST be DDL_CHANGE (not METADATA_ONLY)
+        var d2 = modelingService.getDraft(1L, tbl.modelTableId());
+        ModelColumnInput commentChangedCol = new ModelColumnInput(2, "channel_code", "渠道编码", "varchar(128)", 128, null,
+                false, true, false, false, "NONE", null, false, "", "新列物理注释", deDraft.dataElementId(), 2, null, "");
+        modelingService.saveDraft(admin, tbl.modelTableId(), d2.subjectAreaId(), d2.layerId(),
+                d2.tableName(), d2.cnName(), d2.tableType(), d2.bizDescription(), d2.dbComment(),
+                d2.lockVersion(), List.of(pk, commentChangedCol));
+        var v3 = modelingService.publishVersion(admin, tbl.modelTableId());
+        assertThat(v3.changeType()).isEqualTo("DDL_CHANGE");
+
+        // 3. Lossless DataElement upgrade (cnName only) auto-publishes a METADATA_ONLY version v4!
+        var deDraft2 = dataElementService.getDraft(1L, deDraft.dataElementId());
+        dataElementService.saveDraft(admin, deDraft.dataElementId(),
+                new DataElementDraftCommand(null, "渠道编码(新)", "channel_code", "STRING", 128, null,
+                        true, null, null, null, null, "lossless metadata"), deDraft2.lockVersion());
+        dataElementService.publish(admin, deDraft.dataElementId());
+        standardUpgradeService.batchUpgrade(admin, deDraft.dataElementId(), List.of(tbl.modelTableId()));
+        var versions = modelingService.listVersions(1L, tbl.modelTableId());
+        assertThat(versions.get(0).versionNo()).isEqualTo(4);
+        assertThat(versions.get(0).changeType()).isEqualTo("METADATA_ONLY");
+
+        // 4. Advance METADATA_ONLY deployment pointer without DDL (preserving lastPublishPlanId)
+        java.net.URI uri = java.net.URI.create(datasourceUrl.substring("jdbc:".length()));
+        String schema = uri.getPath().substring(1);
+        var ds = envService.createMysqlDatasource(admin, 1L, "spec-ds", uri.getHost(),
+                uri.getPort() < 0 ? 3306 : uri.getPort(), datasourceUser, datasourcePassword);
+        var map = envService.upsertDbMapping(admin, 1L, 1L, "MYSQL", "dw_spec", ds.id(), schema);
+        assertThat(deploymentPointerService.tryAdvancePointer(
+                1L, tbl.modelTableId(), 1L, 0, map.mappingVersion(), 3, v3.canonicalSchemaHash(), 7777L)).isTrue();
+        var advanced = publishService.advanceMetadataOnlyDeployment(admin, 1L, tbl.modelTableId(), 4, 1L);
+        assertThat(advanced.deployedVersionNo()).isEqualTo(4);
+        assertThat(advanced.deploymentRevision()).isEqualTo(2);
+        assertThat(advanced.lastPublishPlanId()).isEqualTo(7777L);
+
+        // 5. Approval withdrawal transitions PENDING -> CANCELLED and bound plan PENDING_APPROVAL -> CANCELLED;
+        //    EXPORTED plan cannot be cancelled directly; DIRECT_EXEC skips PENDING_APPROVAL cleanly
+        var planA = publishService.createPublishPlan(admin, 1L, tbl.modelTableId(), 4, 1L);
+        var apprA = governanceService.createApproval(admin, 1L, "PUBLISH_PLAN", String.valueOf(planA.id()), "撤回测试");
+        assertThat(publishService.getPublishPlan(1L, planA.id()).status()).isEqualTo("PENDING_APPROVAL");
+        var withdrawn = governanceService.withdrawApproval(admin, apprA.id(), "需求变更撤回");
+        assertThat(withdrawn.status()).isEqualTo("CANCELLED");
+        assertThat(publishService.getPublishPlan(1L, planA.id()).status()).isEqualTo("CANCELLED");
+
+        // EXPORTED cannot be cancelled directly
+        var planB = publishService.createPublishPlan(admin, 1L, tbl.modelTableId(), 4, 1L);
+        publishService.exportPlan(admin, planB.id());
+        assertThatThrownBy(() -> autoExecuteService.cancelPlan(admin, planB.id()))
+                .isInstanceOf(DomainException.class)
+                .hasMessageContaining("不允许撤销");
+
+        // DIRECT_EXEC commitBatch under requirePublishApproval skips PENDING_APPROVAL instead of failing
+        envService.updateApprovalConfig(admin, 1L, new ApprovalConfigView(true, false, false, false));
+        var directRes = autoExecuteService.commitBatch(admin, 1L, 1L,
+                List.of(new BatchPlanItemInput(tbl.modelTableId(), 4)), "DIRECT_EXEC", "门禁直连测试", false);
+        assertThat(directRes.execItems()).singleElement().satisfies(item -> {
+            assertThat(item.outcome()).isEqualTo("SKIPPED");
+            assertThat(item.message()).contains("待审批");
+        });
+    }
+
+    @Test
+    void sharedBatchApprovalCancelMetadataMonotonicityLosslessPhysicalGuardAndRbacParityEnforced() {
+        RequestContext admin = new RequestContext(1L, "guard-admin", RoleGuard.TENANT_ADMIN);
+        RequestContext stdAdmin = new RequestContext(1L, "guard-std", RoleGuard.STANDARD_ADMIN);
+
+        // 1. Two-plan batch bound to a shared PUBLISH_BATCH approval:
+        //    single-plan cancel MUST be rejected (cannot strand sibling plan B);
+        //    cancelBatch MUST atomically withdraw the shared approval & cancel BOTH plans!
+        ModelColumnInput pk = new ModelColumnInput(1, "id", "主键", "bigint", null, null,
+                false, false, true, false, "NONE", null, false, "", "主键", null, null, null, "");
+        var tA = modelingService.createModelTable(admin, 1L, null, 1L,
+                "dw_share", "ods_share_a", "共享审批A", "NORMAL", "", "", List.of(pk));
+        var tB = modelingService.createModelTable(admin, 1L, null, 1L,
+                "dw_share", "ods_share_b", "共享审批B", "NORMAL", "", "", List.of(pk));
+        modelingService.publishVersion(admin, tA.modelTableId());
+        modelingService.publishVersion(admin, tB.modelTableId());
+
+        java.net.URI uri = java.net.URI.create(datasourceUrl.substring("jdbc:".length()));
+        String schema = uri.getPath().substring(1);
+        var ds = envService.createMysqlDatasource(admin, 1L, "share-ds", uri.getHost(),
+                uri.getPort() < 0 ? 3306 : uri.getPort(), datasourceUser, datasourcePassword);
+        var map = envService.upsertDbMapping(admin, 1L, 1L, "MYSQL", "dw_share", ds.id(), schema);
+
+        var batchOut = publishService.createBatchAndPlans(admin, 1L, 1L,
+                List.of(new BatchPlanItemInput(tA.modelTableId(), 1), new BatchPlanItemInput(tB.modelTableId(), 1)),
+                "EXPORT_MANUAL", "双单批次审批测试", false);
+        long planAId = batchOut.createdPlans().get(0).id();
+        long planBId = batchOut.createdPlans().get(1).id();
+
+        var sharedAppr = governanceService.createApproval(admin, 1L, "PUBLISH_BATCH",
+                String.valueOf(batchOut.batchId()), "双单共享批次审批");
+        assertThat(publishService.getPublishPlan(1L, planAId).status()).isEqualTo("PENDING_APPROVAL");
+        assertThat(publishService.getPublishPlan(1L, planBId).status()).isEqualTo("PENDING_APPROVAL");
+
+        // Single-plan cancel MUST fail so plan B is never stranded!
+        assertThatThrownBy(() -> autoExecuteService.cancelPlan(admin, planAId))
+                .isInstanceOf(DomainException.class)
+                .hasMessageContaining("共享批次审批");
+        assertThat(publishService.getPublishPlan(1L, planAId).status()).isEqualTo("PENDING_APPROVAL");
+        assertThat(publishService.getPublishPlan(1L, planBId).status()).isEqualTo("PENDING_APPROVAL");
+        assertThat(governanceService.findApprovalStatus(1L, sharedAppr.id())).isEqualTo("PENDING");
+
+        // Whole-batch cancel withdraws shared approval and cancels BOTH A and B cleanly
+        var cancelBatchRes = autoExecuteService.cancelBatch(admin, batchOut.batchId());
+        assertThat(cancelBatchRes.succeededCount()).isEqualTo(2);
+        assertThat(governanceService.findApprovalStatus(1L, sharedAppr.id())).isEqualTo("CANCELLED");
+        assertThat(publishService.getPublishPlan(1L, planAId).status()).isEqualTo("CANCELLED");
+        assertThat(publishService.getPublishPlan(1L, planBId).status()).isEqualTo("CANCELLED");
+
+        // 2. METADATA_ONLY advance MUST reject rollback to older version AND be idempotent on same-version retry
+        var dA1 = modelingService.getDraft(1L, tA.modelTableId());
+        modelingService.saveDraft(admin, tA.modelTableId(), dA1.subjectAreaId(), dA1.layerId(),
+                dA1.tableName(), "共享审批A-元v2", dA1.tableType(), "说明v2", dA1.dbComment(), dA1.lockVersion(), dA1.columns());
+        var v2Meta = modelingService.publishVersion(admin, tA.modelTableId());
+        assertThat(v2Meta.changeType()).isEqualTo("METADATA_ONLY");
+
+        var dA2 = modelingService.getDraft(1L, tA.modelTableId());
+        modelingService.saveDraft(admin, tA.modelTableId(), dA2.subjectAreaId(), dA2.layerId(),
+                dA2.tableName(), "共享审批A-元v3", dA2.tableType(), "说明v3", dA2.dbComment(), dA2.lockVersion(), dA2.columns());
+        var v3Meta = modelingService.publishVersion(admin, tA.modelTableId());
+        assertThat(v3Meta.changeType()).isEqualTo("METADATA_ONLY");
+
+        // Seed environment deployment at v2 (revision=1), advance to v3 (revision=2)
+        assertThat(deploymentPointerService.tryAdvancePointer(
+                1L, tA.modelTableId(), 1L, 0, map.mappingVersion(), 2, v2Meta.canonicalSchemaHash(), 8888L)).isTrue();
+        var advV3 = publishService.advanceMetadataOnlyDeployment(admin, 1L, tA.modelTableId(), 3, 1L);
+        assertThat(advV3.deployedVersionNo()).isEqualTo(3);
+        assertThat(advV3.deploymentRevision()).isEqualTo(2);
+
+        // Retrying v3 MUST be idempotent (deploymentRevision MUST stay 2!)
+        var retryV3 = publishService.advanceMetadataOnlyDeployment(admin, 1L, tA.modelTableId(), 3, 1L);
+        assertThat(retryV3.deployedVersionNo()).isEqualTo(3);
+        assertThat(retryV3.deploymentRevision()).isEqualTo(2);
+
+        // Passing older METADATA_ONLY version v2 MUST be rejected (no rollback!)
+        assertThatThrownBy(() -> publishService.advanceMetadataOnlyDeployment(admin, 1L, tA.modelTableId(), 2, 1L))
+                .isInstanceOf(DomainException.class)
+                .hasMessageContaining("older than deployed version");
+        assertThat(deploymentPointerService.load(1L, tA.modelTableId(), 1L).deployedVersionNo()).isEqualTo(3);
+        assertThat(deploymentPointerService.load(1L, tA.modelTableId(), 1L).deploymentRevision()).isEqualTo(2);
+
+        // 3. WARN-layer table with varchar(20) bound to STRING(50) DataElement:
+        //    lossless upgrade MUST NOT widen column to 50 and MUST auto-publish METADATA_ONLY (not DDL_CHANGE)
+        var deDraft = dataElementService.createDataElement(admin, "DE_WARN_LOSSLESS",
+                new DataElementDraftCommand(null, "短码", "short_code", "STRING", 50, null,
+                        true, null, null, null, null, "v1"));
+        dataElementService.publish(admin, deDraft.dataElementId());
+
+        ModelColumnInput narrowCol = new ModelColumnInput(2, "short_code", "短码", "varchar(20)", 20, null,
+                false, true, false, false, "NONE", null, false, "", "短码", deDraft.dataElementId(), 1, null, "");
+        var warnTbl = modelingService.createModelTable(admin, 1L, null, 1L,
+                "dw_share", "ods_warn_narrow", "窄字段表", "NORMAL", "", "", List.of(pk, narrowCol));
+        modelingService.publishVersion(admin, warnTbl.modelTableId());
+
+        // Publish lossless v2 of DataElement (cnName only)
+        dataElementService.saveDraft(admin, deDraft.dataElementId(),
+                new DataElementDraftCommand(null, "短码(修订)", "short_code", "STRING", 50, null,
+                        true, null, null, null, null, "desc only"), deDraft.lockVersion());
+        dataElementService.publish(admin, deDraft.dataElementId());
+
+        standardUpgradeService.batchUpgrade(admin, deDraft.dataElementId(), List.of(warnTbl.modelTableId()));
+        var warnDraftAfterV2 = modelingService.getDraft(1L, warnTbl.modelTableId()).columns().get(1);
+        assertThat(warnDraftAfterV2.dataElementVersion()).isEqualTo(2);
+        assertThat(warnDraftAfterV2.lengthVal()).isEqualTo(20);
+        assertThat(warnDraftAfterV2.physicalType()).isEqualTo("varchar(20)");
+        var warnV2 = modelingService.listVersions(1L, warnTbl.modelTableId()).get(0);
+        assertThat(warnV2.versionNo()).isEqualTo(2);
+        assertThat(warnV2.changeType()).isEqualTo("METADATA_ONLY");
+
+        // 4. STANDARD_ADMIN running lossless batchUpgrade updates draft ONLY (MUST NOT auto-publish model version)
+        var deDraft2 = dataElementService.getDraft(1L, deDraft.dataElementId());
+        dataElementService.saveDraft(admin, deDraft.dataElementId(),
+                new DataElementDraftCommand(null, "短码(修订2)", "short_code", "STRING", 50, null,
+                        true, null, null, null, null, "desc only 2"), deDraft2.lockVersion());
+        dataElementService.publish(admin, deDraft.dataElementId());
+
+        standardUpgradeService.batchUpgrade(stdAdmin, deDraft.dataElementId(), List.of(warnTbl.modelTableId()));
+        assertThat(modelingService.getDraft(1L, warnTbl.modelTableId()).columns().get(1).dataElementVersion()).isEqualTo(3);
+        assertThat(modelingService.listVersions(1L, warnTbl.modelTableId()).get(0).versionNo()).isEqualTo(2);
+
+        // Direct publishVersion by STANDARD_ADMIN MUST also be rejected with 403
+        assertThatThrownBy(() -> modelingService.publishVersion(stdAdmin, warnTbl.modelTableId()))
+                .isInstanceOf(DomainException.class)
+                .extracting(e -> ((DomainException) e).getStatus())
+                .isEqualTo(org.springframework.http.HttpStatus.FORBIDDEN);
     }
 }

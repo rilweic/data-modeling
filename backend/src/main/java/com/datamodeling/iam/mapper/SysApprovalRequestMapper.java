@@ -20,4 +20,10 @@ public interface SysApprovalRequestMapper extends BaseMapper<SysApprovalRequestE
 
     int consumeApprovedRequest(@Param("tenantId") long tenantId,
                                @Param("approvalId") long approvalId);
+
+    int withdrawPendingApproval(@Param("tenantId") long tenantId,
+                                @Param("workspaceId") long workspaceId,
+                                @Param("approvalId") long approvalId,
+                                @Param("actorId") String actorId,
+                                @Param("comment") String comment);
 }

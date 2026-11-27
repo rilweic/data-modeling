@@ -24,9 +24,10 @@ import com.datamodeling.publish.service.PublishAndAuditService.BatchAuditResult;
 import com.datamodeling.publish.service.PublishAndAuditService.ComplianceReportView;
 import com.datamodeling.standards.service.DataElementService;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
@@ -39,6 +40,8 @@ import java.util.stream.Collectors;
  */
 @Service
 public class ComplianceAuditService {
+
+    private static final Logger log = LoggerFactory.getLogger(ComplianceAuditService.class);
 
     private final AudComplianceReportMapper complianceReportMapper;
     private final ModelingService modelingService;
@@ -68,7 +71,6 @@ public class ComplianceAuditService {
         this.planMapper = planMapper;
     }
 
-    @Transactional
     public ComplianceReportView runComplianceAudit(RequestContext ctx, long workspaceId, long modelTableId, long environmentId) {
         List<ModelVersionSnapshot> versions = modelingService.listVersions(ctx.tenantId(), modelTableId);
         if (versions.isEmpty()) {
@@ -80,7 +82,7 @@ public class ComplianceAuditService {
         // 1. Naming check (layer prefix)
         boolean namingOk = latest.tableName().toLowerCase(Locale.ROOT).startsWith(layer.code().toLowerCase(Locale.ROOT) + "_");
 
-        // 2. Field standard binding & version drift check
+        // 2. Field standard binding & version drift check (batch-loaded to avoid N+1)
         int totalCols = latest.columns().size();
         int boundCols = 0;
         int versionDriftCount = 0;
@@ -89,10 +91,17 @@ public class ComplianceAuditService {
         if (!namingOk) {
             findings.add("表名未以分层前缀 " + layer.code().toLowerCase(Locale.ROOT) + "_ 开头（-15 分）");
         }
+        Set<Long> boundElementIds = new HashSet<>();
+        for (ModelColumnInput col : latest.columns()) {
+            if (col.dataElementId() != null && col.dataElementVersion() != null) {
+                boundElementIds.add(col.dataElementId());
+            }
+        }
+        Map<Long, Integer> latestElementVersions = dataElementService.findLatestVersions(ctx.tenantId(), boundElementIds);
         for (ModelColumnInput col : latest.columns()) {
             if (col.dataElementId() != null && col.dataElementVersion() != null) {
                 boundCols++;
-                Integer deLatest = dataElementService.findLatestVersion(ctx.tenantId(), col.dataElementId());
+                Integer deLatest = latestElementVersions.get(col.dataElementId());
                 if (deLatest != null && deLatest > col.dataElementVersion()) {
                     versionDriftCount++;
                     findings.add("字段 " + col.colName() + " 数据元版本漂移（绑定 v" + col.dataElementVersion() + " < 最新 v" + deLatest + "，-5 分）");
@@ -173,6 +182,7 @@ public class ComplianceAuditService {
             detail.put("findings", findings);
             detailJson = objectMapper.writeValueAsString(detail);
         } catch (Exception e) {
+            log.warn("Failed to serialize compliance audit detail JSON for table={} env={}", modelTableId, environmentId, e);
             detailJson = "{}";
         }
 

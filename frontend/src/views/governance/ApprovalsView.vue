@@ -4,8 +4,10 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import { onMounted, reactive, ref } from 'vue'
 import PageHeader from '../../components/PageHeader.vue'
 import { governanceApi, type ApprovalConfigView, type ApprovalView } from '../../api/governance'
+import { useAuthStore } from '../../stores/auth'
 import { usePermissions } from '../../utils/rbac'
 
+const auth = useAuthStore()
 const perms = usePermissions()
 const loading = ref(false)
 const drawerVisible = ref(false)
@@ -30,6 +32,7 @@ const form = reactive({
 
 const resourceTypeLabels: Record<string, string> = {
   PUBLISH_PLAN: '模型物化单',
+  PUBLISH_BATCH: '物化批次',
   DATA_ELEMENT: '数据元发布',
   CODE_SET: '码表发布',
   MODEL_TABLE: '模型表变更',
@@ -42,9 +45,15 @@ function resourceTypeLabel(type: string) {
 function statusMeta(status: string): { label: string; type: 'success' | 'warning' | 'danger' | 'info' } {
   if (status === 'APPROVED') return { label: '已通过', type: 'success' }
   if (status === 'CONSUMED') return { label: '已生效', type: 'info' }
+  if (status === 'CANCELLED') return { label: '已撤回', type: 'info' }
   if (status === 'REJECTED') return { label: '已驳回', type: 'danger' }
   if (status === 'PENDING') return { label: '待审批', type: 'warning' }
   return { label: status, type: 'info' }
+}
+
+function canWithdraw(row: ApprovalView): boolean {
+  if (row.status !== 'PENDING') return false
+  return row.requesterId === auth.user?.username || perms.canDecideApprovals.value
 }
 
 function formatTime(ts?: string | null) {
@@ -63,16 +72,21 @@ async function load() {
 }
 
 async function create() {
-  if (!form.resourceId.trim() || !form.title.trim()) {
+  const normalizedId = form.resourceId.trim().replace(/^#/, '')
+  if (!normalizedId || !form.title.trim()) {
     ElMessage.warning('请填写资源标识与审批标题')
+    return
+  }
+  if (!/^\d+$/.test(normalizedId)) {
+    ElMessage.warning('资源标识必须为纯数字 ID（如：4）')
     return
   }
   form.saving = true
   try {
     await governanceApi.createApproval({
       resourceType: form.resourceType,
-      resourceId: form.resourceId,
-      title: form.title,
+      resourceId: normalizedId,
+      title: form.title.trim(),
     })
     ElMessage.success('审批申请已提交')
     drawerVisible.value = false
@@ -94,6 +108,20 @@ async function decide(row: ApprovalView, approve: boolean) {
     })
     await governanceApi.decideApproval(row.id, approve, value || '')
     ElMessage.success(approve ? '已通过' : '已驳回')
+    load()
+  } catch {
+    // cancelled
+  }
+}
+
+async function withdraw(row: ApprovalView) {
+  try {
+    const { value } = await ElMessageBox.prompt('撤回原因（可选）', `撤回审批单 #${row.id}`, {
+      confirmButtonText: '确认撤回',
+      cancelButtonText: '取消',
+    })
+    await governanceApi.withdrawApproval(row.id, value || '')
+    ElMessage.success('审批单已撤回')
     load()
   } catch {
     // cancelled
@@ -145,7 +173,9 @@ onMounted(load)
         <el-radio-button value="">全部</el-radio-button>
         <el-radio-button value="PENDING">待审批</el-radio-button>
         <el-radio-button value="APPROVED">已通过</el-radio-button>
+        <el-radio-button value="CONSUMED">已生效</el-radio-button>
         <el-radio-button value="REJECTED">已驳回</el-radio-button>
+        <el-radio-button value="CANCELLED">已撤回</el-radio-button>
       </el-radio-group>
     </div>
 
@@ -180,11 +210,14 @@ onMounted(load)
       <el-table-column prop="decisionComment" label="审批意见" min-width="160">
         <template #default="{ row }">{{ row.decisionComment || '-' }}</template>
       </el-table-column>
-      <el-table-column v-if="perms.canDecideApprovals.value" label="操作" width="130" fixed="right">
+      <el-table-column v-if="perms.canRunAudit.value" label="操作" width="168" fixed="right">
         <template #default="{ row }">
           <template v-if="row.status === 'PENDING'">
-            <el-button link type="success" @click="decide(row, true)">通过</el-button>
-            <el-button link type="danger" @click="decide(row, false)">驳回</el-button>
+            <template v-if="perms.canDecideApprovals.value">
+              <el-button link type="success" @click="decide(row, true)">通过</el-button>
+              <el-button link type="danger" @click="decide(row, false)">驳回</el-button>
+            </template>
+            <el-button v-if="canWithdraw(row)" link type="warning" @click="withdraw(row)">撤回</el-button>
           </template>
           <span v-else style="font-size: 12px; color: var(--el-text-color-secondary)">已处理</span>
         </template>
@@ -196,11 +229,12 @@ onMounted(load)
         <el-form-item label="审批类型">
           <el-select v-model="form.resourceType" style="width: 100%">
             <el-option value="PUBLISH_PLAN" label="模型物化单" />
+            <el-option value="PUBLISH_BATCH" label="物化批次" />
             <el-option value="DATA_ELEMENT" label="数据元发布" />
             <el-option value="CODE_SET" label="码表发布" />
           </el-select>
         </el-form-item>
-        <el-form-item label="资源标识" required><el-input v-model="form.resourceId" placeholder="如：#4" /></el-form-item>
+        <el-form-item label="资源标识" required><el-input v-model="form.resourceId" placeholder="请输入纯数字 ID（如：4）" /></el-form-item>
         <el-form-item label="标题" required><el-input v-model="form.title" placeholder="如：dwd_trd_order_di 物化至 PROD" /></el-form-item>
       </el-form>
       <template #footer>

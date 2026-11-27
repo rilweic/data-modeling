@@ -27,6 +27,7 @@ public class GovernanceAndUserController {
 
     public record CreateApprovalReq(Long workspaceId, @NotBlank String resourceType, @NotBlank String resourceId, @NotBlank String title) {}
     public record DecideReq(boolean approve, String comment) {}
+    public record WithdrawReq(String reason) {}
     public record UpdateApprovalConfigReq(boolean requirePublishApproval, boolean requireApprovalForControlled,
                                           boolean requireApprovalForProd, boolean requireStandardApproval) {}
     public record CreateUserReq(@NotBlank String username, @NotBlank String displayName, @NotBlank String password, @NotBlank String roleCode) {}
@@ -77,6 +78,14 @@ public class GovernanceAndUserController {
         RequestContext ctx = RequestContext.from(req);
         RoleGuard.requireAny(ctx, RoleGuard.TENANT_ADMIN, RoleGuard.STANDARD_ADMIN, RoleGuard.WORKSPACE_ADMIN);
         return service.decideApproval(ctx, id, body.approve(), body.comment());
+    }
+
+    @PostMapping("/approvals/{id}/withdraw")
+    public ApprovalView withdrawApproval(HttpServletRequest req, @PathVariable long id,
+                                         @RequestBody(required = false) WithdrawReq body) {
+        RequestContext ctx = RequestContext.from(req);
+        RoleGuard.requireAny(ctx, RoleGuard.TENANT_ADMIN, RoleGuard.STANDARD_ADMIN, RoleGuard.WORKSPACE_ADMIN, RoleGuard.DW_DEVELOPER);
+        return service.withdrawApproval(ctx, id, body == null ? null : body.reason());
     }
 
     @GetMapping("/audit/logs")

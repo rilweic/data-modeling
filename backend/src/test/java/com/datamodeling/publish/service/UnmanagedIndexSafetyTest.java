@@ -125,4 +125,35 @@ class UnmanagedIndexSafetyTest {
         assertThat(com.datamodeling.engine.mysql.Mysql8JdbcIntrospector.isActiveDdlSession(
                 "Waiting for table metadata lock", "SELECT * FROM orders", "orders")).isTrue();
     }
+
+    @Test
+    void mysql8DialectEmitsFspOnUpdateCurrentTimestampAndEscalatesLargeTableNonNullAdd() {
+        Mysql8Dialect dialect = new Mysql8Dialect();
+        CanonicalColumn tsCol = dialect.canonicalizeRawColumn(
+                "updated_at", "datetime(3)", false, "CURRENT_TIMESTAMP(3)",
+                "DEFAULT_GENERATED ON UPDATE CURRENT_TIMESTAMP",
+                null, null, "utf8mb4", "utf8mb4_0900_ai_ci", "更新时间", 1);
+        CanonicalTableSchema targetCreate = new CanonicalTableSchema(
+                "t_ts", "InnoDB", "utf8mb4", "utf8mb4_0900_ai_ci", "",
+                List.of(tsCol), List.of(), List.of(), null, null);
+        var createPlan = dialect.planDiff("dw_dev", null, targetCreate);
+        assertThat(createPlan.statements().get(0).ddlSql())
+                .contains("ON UPDATE CURRENT_TIMESTAMP(3)");
+
+        CanonicalColumn idCol = dialect.canonicalizeRawColumn(
+                "id", "bigint", false, null, "", null, null, "utf8mb4", "utf8mb4_0900_ai_ci", "", 1);
+        CanonicalColumn reqCol = dialect.canonicalizeRawColumn(
+                "biz_code", "varchar(32)", false, null, "", "utf8mb4", "utf8mb4_0900_ai_ci",
+                "utf8mb4", "utf8mb4_0900_ai_ci", "", 2);
+        CanonicalTableSchema liveLarge = new CanonicalTableSchema(
+                "t_big", "InnoDB", "utf8mb4", "utf8mb4_0900_ai_ci", "",
+                List.of(idCol), List.of("id"), List.of(), 10_000_000L, 1024L * 1024L);
+        CanonicalTableSchema targetLarge = new CanonicalTableSchema(
+                "t_big", "InnoDB", "utf8mb4", "utf8mb4_0900_ai_ci", "",
+                List.of(idCol, reqCol), List.of("id"), List.of(), null, null);
+        var addPlan = dialect.planDiff("dw_dev", liveLarge, targetLarge);
+        assertThat(addPlan.statements()).singleElement()
+                .satisfies(st -> assertThat(st.runtimeImpact())
+                        .isEqualTo(com.datamodeling.engine.spi.EngineDialect.RuntimeImpact.HIGH_LOCK_OR_REBUILD));
+    }
 }

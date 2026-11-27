@@ -3,11 +3,14 @@ package com.datamodeling.standards.service;
 import com.datamodeling.common.AuditAndOutboxWriter;
 import com.datamodeling.common.GlobalExceptionHandler.DomainException;
 import com.datamodeling.common.RequestContext;
+import com.datamodeling.common.RoleGuard;
 import com.datamodeling.modeling.service.ModelingService;
 import com.datamodeling.modeling.service.ModelingService.DataElementColumnUsage;
 import com.datamodeling.standards.domain.StandardModels.CodeSetItemInput;
 import com.datamodeling.standards.domain.StandardModels.CodeSetVersionSnapshot;
 import com.datamodeling.standards.domain.StandardModels.DataElementVersionSnapshot;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
@@ -22,6 +25,8 @@ import java.util.stream.Collectors;
  */
 @Service
 public class StandardUpgradeService {
+
+    private static final Logger log = LoggerFactory.getLogger(StandardUpgradeService.class);
 
     public enum UpgradeTier {
         METADATA_LOSSLESS,
@@ -84,16 +89,31 @@ public class StandardUpgradeService {
         Map<Integer, DataElementVersionSnapshot> byVer = new HashMap<>();
         for (DataElementVersionSnapshot v : versions) byVer.put(v.versionNo(), v);
 
-        int currentDeSecLevel = lookupSecurityLevel(tenantId, latest.classificationId());
-
         List<DataElementColumnUsage> usages = modelingService.listDraftColumnsByDataElement(tenantId, dataElementId);
+
+        // Batch-load all referenced classification security levels in one query (avoid N+1)
+        Set<Long> classIds = new HashSet<>();
+        if (latest.classificationId() != null) classIds.add(latest.classificationId());
+        for (DataElementColumnUsage u : usages) {
+            if (u.localClassificationId() != null) classIds.add(u.localClassificationId());
+        }
+        Map<Long, Integer> secLevels = (wordRootService == null || classIds.isEmpty())
+                ? Map.of()
+                : wordRootService.findSecurityLevels(tenantId, classIds);
+        int currentDeSecLevel = latest.classificationId() == null ? 0 : secLevels.getOrDefault(latest.classificationId(), 0);
+
+        // Cache code set version snapshots across columns in this analysis pass
+        Map<String, CodeSetVersionSnapshot> csCache = new HashMap<>();
+        Map<Integer, UpgradeTier> tierByPinnedVer = new HashMap<>();
+
         return usages.stream().map(u -> {
             int pinnedVer = u.pinnedVersion();
-            int localLevel = lookupSecurityLevel(tenantId, u.localClassificationId());
+            int localLevel = u.localClassificationId() == null ? 0 : secLevels.getOrDefault(u.localClassificationId(), 0);
             int effectiveLevel = Math.max(currentDeSecLevel, localLevel);
 
             DataElementVersionSnapshot pinned = byVer.get(pinnedVer);
-            UpgradeTier tier = classifyUpgradeTier(tenantId, pinned, latest);
+            UpgradeTier tier = tierByPinnedVer.computeIfAbsent(
+                    pinnedVer, pv -> classifyUpgradeTier(tenantId, pinned, latest, csCache));
             String summary = (pinnedVer == latest.versionNo())
                     ? "已是最新版本 v" + latest.versionNo()
                     : describeDiff(pinned, latest);
@@ -126,7 +146,8 @@ public class StandardUpgradeService {
         Set<Long> targetSet = new HashSet<>(modelTableIds);
         int upgraded = 0;
         List<String> skippedBreaking = new ArrayList<>();
-        Map<Long, Set<String>> safeColsByTable = new LinkedHashMap<>();
+        Map<Long, Map<String, Boolean>> safeColsByTable = new LinkedHashMap<>();
+        Set<Long> tablesWithNonLosslessOrBreaking = new HashSet<>();
 
         for (ImpactedModelColumn imp : impacts) {
             if (!targetSet.contains(imp.modelTableId()) || imp.pinnedVersion() >= latest.versionNo()) {
@@ -134,17 +155,39 @@ public class StandardUpgradeService {
             }
             if (imp.upgradeTier() == UpgradeTier.BREAKING_MANUAL_ONLY) {
                 skippedBreaking.add(imp.tableName() + "." + imp.colName() + " (" + imp.diffSummary() + ")");
+                tablesWithNonLosslessOrBreaking.add(imp.modelTableId());
                 continue;
             }
-            safeColsByTable.computeIfAbsent(imp.modelTableId(), k -> new LinkedHashSet<>()).add(imp.colName());
+            boolean isLossless = imp.upgradeTier() == UpgradeTier.METADATA_LOSSLESS;
+            if (!isLossless) {
+                tablesWithNonLosslessOrBreaking.add(imp.modelTableId());
+            }
+            safeColsByTable.computeIfAbsent(imp.modelTableId(), k -> new LinkedHashMap<>())
+                    .put(imp.colName(), isLossless);
         }
 
-        for (Map.Entry<Long, Set<String>> entry : safeColsByTable.entrySet()) {
-            // Delegate to ModelingService with ONLY the verified non-breaking columns for this table!
+        // Auto-publishing a model version requires the SAME RBAC as ModelingController.publishVersion
+        // (STANDARD_ADMIN may upgrade drafts, leaving publication to a model owner)
+        boolean canPublishModel = RoleGuard.TENANT_ADMIN.equalsIgnoreCase(ctx.roleCode())
+                || RoleGuard.WORKSPACE_ADMIN.equalsIgnoreCase(ctx.roleCode())
+                || RoleGuard.DW_DEVELOPER.equalsIgnoreCase(ctx.roleCode());
+
+        for (Map.Entry<Long, Map<String, Boolean>> entry : safeColsByTable.entrySet()) {
+            long tableId = entry.getKey();
+            boolean pureLosslessTable = !tablesWithNonLosslessOrBreaking.contains(tableId);
+            boolean wasCleanPublished = pureLosslessTable
+                    && !modelingService.hasUnpublishedChanges(ctx.tenantId(), tableId);
+
+            // Delegate to ModelingService with per-column lossless flag so lossless upgrades NEVER mutate physical lengths
             if (modelingService.applyStandardUpgradeToDraft(
-                    ctx, entry.getKey(), dataElementId, entry.getValue(),
+                    ctx, tableId, dataElementId, entry.getValue(),
                     latest.versionNo(), latest.lengthVal(), latest.scaleVal())) {
                 upgraded++;
+                // Spec (architecture-and-mvp.md:191): lossless metadata upgrade auto-publishes a verified METADATA_ONLY
+                // version ONLY when the table was clean AND the caller holds model-publish permission.
+                if (wasCleanPublished && canPublishModel) {
+                    modelingService.publishMetadataOnlyVersion(ctx, tableId);
+                }
             }
         }
 
@@ -155,10 +198,17 @@ public class StandardUpgradeService {
     }
 
     public UpgradeTier classifyUpgradeTier(DataElementVersionSnapshot from, DataElementVersionSnapshot to) {
-        return classifyUpgradeTier(0L, from, to);
+        return classifyUpgradeTier(0L, from, to, null);
     }
 
     public UpgradeTier classifyUpgradeTier(long tenantId, DataElementVersionSnapshot from, DataElementVersionSnapshot to) {
+        return classifyUpgradeTier(tenantId, from, to, null);
+    }
+
+    private UpgradeTier classifyUpgradeTier(
+            long tenantId, DataElementVersionSnapshot from, DataElementVersionSnapshot to,
+            Map<String, CodeSetVersionSnapshot> csCache
+    ) {
         if (from == null || from.versionNo() == to.versionNo()) {
             return UpgradeTier.METADATA_LOSSLESS;
         }
@@ -167,7 +217,7 @@ public class StandardUpgradeService {
         if (!Objects.equals(from.codeSetId(), to.codeSetId())
                 || !Objects.equals(from.codeSetVersion(), to.codeSetVersion())) {
             UpgradeTier csTier = classifyCodeSetTransition(tenantId, from.codeSetId(), from.codeSetVersion(),
-                    to.codeSetId(), to.codeSetVersion());
+                    to.codeSetId(), to.codeSetVersion(), csCache);
             if (csTier == UpgradeTier.BREAKING_MANUAL_ONLY) {
                 return UpgradeTier.BREAKING_MANUAL_ONLY;
             }
@@ -206,7 +256,8 @@ public class StandardUpgradeService {
     }
 
     private UpgradeTier classifyCodeSetTransition(
-            long tenantId, Long fromId, Integer fromVer, Long toId, Integer toVer
+            long tenantId, Long fromId, Integer fromVer, Long toId, Integer toVer,
+            Map<String, CodeSetVersionSnapshot> csCache
     ) {
         // Removing a code set restriction relaxes allowed values
         if (fromId != null && toId == null) {
@@ -220,8 +271,8 @@ public class StandardUpgradeService {
             return UpgradeTier.BREAKING_MANUAL_ONLY;
         }
         try {
-            CodeSetVersionSnapshot oldCs = codeSetService.getVersion(tenantId, fromId, fromVer);
-            CodeSetVersionSnapshot newCs = codeSetService.getVersion(tenantId, toId, toVer);
+            CodeSetVersionSnapshot oldCs = loadCodeSetVersion(tenantId, fromId, fromVer, csCache);
+            CodeSetVersionSnapshot newCs = loadCodeSetVersion(tenantId, toId, toVer, csCache);
             Set<String> oldCodes = oldCs.items().stream().map(CodeSetItemInput::itemCode).collect(Collectors.toSet());
             Set<String> newCodes = newCs.items().stream().map(CodeSetItemInput::itemCode).collect(Collectors.toSet());
             if (!newCodes.containsAll(oldCodes)) {
@@ -231,8 +282,20 @@ public class StandardUpgradeService {
                     ? UpgradeTier.COMPATIBLE_WIDEN
                     : UpgradeTier.METADATA_LOSSLESS;
         } catch (Exception ex) {
+            log.warn("Failed to inspect code set transition {}@v{} -> {}@v{}, treating as BREAKING_MANUAL_ONLY",
+                    fromId, fromVer, toId, toVer, ex);
             return UpgradeTier.BREAKING_MANUAL_ONLY;
         }
+    }
+
+    private CodeSetVersionSnapshot loadCodeSetVersion(
+            long tenantId, long codeSetId, int versionNo, Map<String, CodeSetVersionSnapshot> csCache
+    ) {
+        if (csCache == null) {
+            return codeSetService.getVersion(tenantId, codeSetId, versionNo);
+        }
+        return csCache.computeIfAbsent(codeSetId + ":" + versionNo,
+                k -> codeSetService.getVersion(tenantId, codeSetId, versionNo));
     }
 
     private String describeDiff(DataElementVersionSnapshot from, DataElementVersionSnapshot to) {
@@ -251,10 +314,5 @@ public class StandardUpgradeService {
             diffs.add("仅元数据/名称/说明更新");
         }
         return String.join("；", diffs);
-    }
-
-    private int lookupSecurityLevel(long tenantId, Long classificationId) {
-        if (classificationId == null || wordRootService == null) return 0;
-        return wordRootService.findSecurityLevel(tenantId, classificationId);
     }
 }

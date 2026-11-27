@@ -14,8 +14,10 @@ import com.datamodeling.iam.service.EnvironmentService;
 import com.datamodeling.iam.service.EnvironmentService.DatasourceWithSecret;
 import com.datamodeling.iam.service.EnvironmentService.DbMappingView;
 import com.datamodeling.iam.service.EnvironmentService.EnvironmentView;
+import com.datamodeling.iam.service.GovernanceAndUserService;
 import com.datamodeling.modeling.service.ModelingService;
 import com.datamodeling.modeling.service.ModelingService.ModelVersionSnapshot;
+import com.datamodeling.publish.domain.PublishStateMachine.PublishStatus;
 import com.datamodeling.publish.mapper.PubPublishPlanMapper;
 import com.datamodeling.publish.mapper.PubPublishStatementMapper;
 import com.datamodeling.publish.mapper.PubTargetLockMapper;
@@ -30,11 +32,13 @@ import com.datamodeling.publish.service.PublishAndAuditService.BatchPlanItemInpu
 import com.datamodeling.publish.service.PublishAndAuditService.CommitBatchResult;
 import com.datamodeling.publish.service.PublishAndAuditService.PublishBatchView;
 import com.datamodeling.publish.service.PublishAndAuditService.PublishPlanView;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.scheduling.annotation.Scheduled;
 
@@ -50,10 +54,20 @@ import java.util.*;
 @Service
 public class AutoExecuteService {
 
+    private static final Logger log = LoggerFactory.getLogger(AutoExecuteService.class);
+
+    private static final Set<String> CANCELLABLE_STATUSES = Set.of(
+            PublishStatus.DRAFT.name(),
+            PublishStatus.PENDING_APPROVAL.name(),
+            PublishStatus.READY.name(),
+            PublishStatus.VERIFY_FAILED.name()
+    );
+
     private final PubPublishPlanMapper publishPlanMapper;
     private final PubPublishStatementMapper publishStatementMapper;
     private final PubTargetLockMapper targetLockMapper;
     private final EnvironmentService envService;
+    private final GovernanceAndUserService governanceService;
     private final ModelingService modelingService;
     private final Mysql8Dialect mysql8Dialect;
     private final Mysql8JdbcIntrospector introspector;
@@ -67,6 +81,7 @@ public class AutoExecuteService {
             PubPublishStatementMapper publishStatementMapper,
             PubTargetLockMapper targetLockMapper,
             EnvironmentService envService,
+            GovernanceAndUserService governanceService,
             ModelingService modelingService,
             Mysql8Dialect mysql8Dialect,
             Mysql8JdbcIntrospector introspector,
@@ -79,6 +94,7 @@ public class AutoExecuteService {
         this.publishStatementMapper = publishStatementMapper;
         this.targetLockMapper = targetLockMapper;
         this.envService = envService;
+        this.governanceService = governanceService;
         this.modelingService = modelingService;
         this.mysql8Dialect = mysql8Dialect;
         this.introspector = introspector;
@@ -129,20 +145,28 @@ public class AutoExecuteService {
         if (isDirect && !created.createdPlans().isEmpty()) {
             boolean isControlled = !EnvironmentService.MODE_DIRECT.equalsIgnoreCase(env.controlMode());
             for (PublishPlanView p : created.createdPlans()) {
+                if (PublishStatus.PENDING_APPROVAL.name().equals(p.status()) || "NEEDS_APPROVAL".equals(p.status())) {
+                    execItems.add(new BatchActionItemResult(p.id(), p.tableName(), "SKIPPED",
+                            "已命中审批门禁，处于待审批状态，请审批通过后再执行"));
+                    continue;
+                }
                 boolean highRisk = "BREAKING".equalsIgnoreCase(p.maxDataRisk())
                         || "HIGH_LOCK_OR_REBUILD".equalsIgnoreCase(p.maxRuntimeImpact());
                 if (isControlled && highRisk) {
                     try {
-                        cancelPlan(ctx, p.id());
-                    } catch (Exception ignored) {
+                        cancelPlanInTx(ctx, p.id());
+                        execItems.add(new BatchActionItemResult(p.id(), p.tableName(), "SKIPPED",
+                                "受控环境禁止直连高危变更，已自动撤销，请使用「打包导出 SQL」交外部执行"));
+                    } catch (Exception cancelEx) {
+                        log.warn("Failed to cancel controlled high-risk plan #{} during direct commitBatch", p.id(), cancelEx);
+                        execItems.add(new BatchActionItemResult(p.id(), p.tableName(), "FAILED",
+                                "受控高危变更禁止直连，且自动撤销失败：" + (cancelEx.getMessage() != null ? cancelEx.getMessage() : "未知错误")));
                     }
-                    execItems.add(new BatchActionItemResult(p.id(), p.tableName(), "SKIPPED",
-                            "受控环境禁止直连高危变更，已跳过，请使用「打包导出 SQL」交外部执行"));
                     continue;
                 }
                 try {
                     PublishPlanView after = executePlan(ctx, p.id(), confirmHighRisk);
-                    if ("SUCCEEDED".equals(after.status())) {
+                    if (PublishStatus.SUCCEEDED.name().equals(after.status())) {
                         execItems.add(new BatchActionItemResult(p.id(), p.tableName(), "SUCCEEDED", "执行并核验通过"));
                     } else {
                         execItems.add(new BatchActionItemResult(p.id(), p.tableName(), "FAILED", "执行后状态：" + after.status()));
@@ -170,23 +194,56 @@ public class AutoExecuteService {
 
     public BatchPlanActionResult cancelBatch(RequestContext ctx, long batchId) {
         List<Long> planIds = publishAndAuditService.listPlanIdsInBatch(ctx.tenantId(), batchId);
+        if (planIds.isEmpty()) {
+            return new BatchPlanActionResult(0, 0, 0, 0, List.of());
+        }
+        // Group PENDING_APPROVAL plans sharing an approval_id so batch approvals are withdrawn atomically via withdrawApproval
+        List<PubPublishPlanEntity> entities = publishPlanMapper.selectList(Wrappers.<PubPublishPlanEntity>lambdaQuery()
+                .eq(PubPublishPlanEntity::getTenantId, ctx.tenantId())
+                .eq(PubPublishPlanEntity::getWorkspaceId, RoleGuard.DEFAULT_WORKSPACE_ID)
+                .in(PubPublishPlanEntity::getId, planIds));
+        Map<Long, List<PubPublishPlanEntity>> pendingByApproval = new LinkedHashMap<>();
+        for (PubPublishPlanEntity e : entities) {
+            if (PublishStatus.PENDING_APPROVAL.name().equals(e.getStatus()) && e.getApprovalId() != null) {
+                pendingByApproval.computeIfAbsent(e.getApprovalId(), k -> new ArrayList<>()).add(e);
+            }
+        }
+
+        Set<Long> handledPlanIds = new HashSet<>();
         List<BatchActionItemResult> items = new ArrayList<>();
         int ok = 0, skip = 0, fail = 0;
-        for (Long id : planIds) {
-            try {
-                PublishPlanView p = publishAndAuditService.getPublishPlan(ctx.tenantId(), id);
-                if (!"READY".equals(p.status()) && !"EXPORTED".equals(p.status()) && !"VERIFY_FAILED".equals(p.status())) {
-                    skip++;
-                    items.add(new BatchActionItemResult(id, p.tableName(), "SKIPPED", "当前状态 [" + p.status() + "] 不可撤销"));
-                    continue;
-                }
-                cancelPlan(ctx, id);
-                ok++;
-                items.add(new BatchActionItemResult(id, p.tableName(), "SUCCEEDED", "已撤销"));
-            } catch (Exception ex) {
-                fail++;
-                items.add(new BatchActionItemResult(id, "#" + id, "FAILED", ex.getMessage() != null ? ex.getMessage() : "撤销异常"));
+
+        for (Map.Entry<Long, List<PubPublishPlanEntity>> entry : pendingByApproval.entrySet()) {
+            long approvalId = entry.getKey();
+            List<PubPublishPlanEntity> group = entry.getValue();
+            if (group.size() <= 1) {
+                continue;
             }
+            try {
+                governanceService.withdrawApproval(ctx, approvalId, "撤销物化批次 #" + batchId);
+                for (PubPublishPlanEntity pe : group) {
+                    handledPlanIds.add(pe.getId());
+                    PublishPlanView pv = publishAndAuditService.getPublishPlan(ctx.tenantId(), pe.getId());
+                    ok++;
+                    items.add(new BatchActionItemResult(pe.getId(), pv.tableName(), "SUCCEEDED", "已撤回共享批次审批并撤销"));
+                }
+            } catch (Exception ex) {
+                for (PubPublishPlanEntity pe : group) {
+                    handledPlanIds.add(pe.getId());
+                    fail++;
+                    items.add(new BatchActionItemResult(pe.getId(), "#" + pe.getId(), "FAILED",
+                            ex.getMessage() != null ? ex.getMessage() : "撤回共享批次审批失败"));
+                }
+            }
+        }
+
+        List<Long> remaining = planIds.stream().filter(id -> !handledPlanIds.contains(id)).toList();
+        if (!remaining.isEmpty()) {
+            BatchPlanActionResult rest = cancelPlansInternal(ctx, remaining);
+            ok += rest.succeededCount();
+            skip += rest.skippedCount();
+            fail += rest.failedCount();
+            items.addAll(rest.items());
         }
         return new BatchPlanActionResult(planIds.size(), ok, skip, fail, items);
     }
@@ -197,7 +254,7 @@ public class AutoExecuteService {
         for (Long id : planIds) {
             try {
                 PublishPlanView p = publishAndAuditService.getPublishPlan(ctx.tenantId(), id);
-                if (!"READY".equals(p.status())) {
+                if (!PublishStatus.READY.name().equals(p.status())) {
                     skip++;
                     items.add(new BatchActionItemResult(id, p.tableName(), "SKIPPED", "当前状态 [" + p.status() + "] 不可执行"));
                     continue;
@@ -215,7 +272,7 @@ public class AutoExecuteService {
                     continue;
                 }
                 PublishPlanView after = executePlan(ctx, id, false);
-                if ("SUCCEEDED".equals(after.status())) {
+                if (PublishStatus.SUCCEEDED.name().equals(after.status())) {
                     ok++;
                     items.add(new BatchActionItemResult(id, p.tableName(), "SUCCEEDED", "执行并核验通过"));
                 } else {
@@ -231,17 +288,21 @@ public class AutoExecuteService {
     }
 
     public BatchPlanActionResult cancelPlansBatch(RequestContext ctx, List<Long> planIds) {
+        return cancelPlansInternal(ctx, planIds);
+    }
+
+    private BatchPlanActionResult cancelPlansInternal(RequestContext ctx, List<Long> planIds) {
         List<BatchActionItemResult> items = new ArrayList<>();
         int ok = 0, skip = 0, fail = 0;
         for (Long id : planIds) {
             try {
                 PublishPlanView p = publishAndAuditService.getPublishPlan(ctx.tenantId(), id);
-                if (!"READY".equals(p.status()) && !"VERIFY_FAILED".equals(p.status())) {
+                if (!CANCELLABLE_STATUSES.contains(p.status())) {
                     skip++;
                     items.add(new BatchActionItemResult(id, p.tableName(), "SKIPPED", "当前状态 [" + p.status() + "] 不可撤销"));
                     continue;
                 }
-                cancelPlan(ctx, id);
+                cancelPlanInTx(ctx, id);
                 ok++;
                 items.add(new BatchActionItemResult(id, p.tableName(), "SUCCEEDED", "已撤销"));
             } catch (Exception ex) {
@@ -474,20 +535,51 @@ public class AutoExecuteService {
         }
     }
 
-    @Transactional
     public PublishPlanView cancelPlan(RequestContext ctx, long planId) {
+        return cancelPlanInTx(ctx, planId);
+    }
+
+    private PublishPlanView cancelPlanInTx(RequestContext ctx, long planId) {
         RoleGuard.requireAny(ctx, RoleGuard.TENANT_ADMIN, RoleGuard.WORKSPACE_ADMIN, RoleGuard.DW_DEVELOPER);
-        int updated = publishPlanMapper.update(null, Wrappers.<PubPublishPlanEntity>lambdaUpdate()
-                .set(PubPublishPlanEntity::getStatus, "CANCELLED")
-                .set(PubPublishPlanEntity::getUpdatedBy, ctx.actorId())
-                .eq(PubPublishPlanEntity::getTenantId, ctx.tenantId())
-                .eq(PubPublishPlanEntity::getWorkspaceId, RoleGuard.DEFAULT_WORKSPACE_ID)
-                .eq(PubPublishPlanEntity::getId, planId)
-                .in(PubPublishPlanEntity::getStatus, List.of("DRAFT", "READY", "EXPORTED", "VERIFY_FAILED")));
-        if (updated == 0) {
-            throw new DomainException(HttpStatus.CONFLICT, "当前状态的发布单不允许撤销");
-        }
-        return publishAndAuditService.getPublishPlan(ctx.tenantId(), planId);
+        return transaction.execute(status -> {
+            PubPublishPlanEntity plan = publishPlanMapper.selectPlanForUpdate(
+                    ctx.tenantId(), RoleGuard.DEFAULT_WORKSPACE_ID, planId);
+            if (plan == null) {
+                throw new DomainException(HttpStatus.NOT_FOUND, "物化单不存在或不属于当前工作空间: " + planId);
+            }
+            if (!CANCELLABLE_STATUSES.contains(plan.getStatus())) {
+                throw new DomainException(HttpStatus.CONFLICT, "当前状态 [" + plan.getStatus() + "] 的发布单不允许撤销");
+            }
+            if (plan.getApprovalId() != null && PublishStatus.PENDING_APPROVAL.name().equals(plan.getStatus())) {
+                Long sharedSiblings = publishPlanMapper.selectCount(Wrappers.<PubPublishPlanEntity>lambdaQuery()
+                        .eq(PubPublishPlanEntity::getTenantId, ctx.tenantId())
+                        .eq(PubPublishPlanEntity::getWorkspaceId, RoleGuard.DEFAULT_WORKSPACE_ID)
+                        .eq(PubPublishPlanEntity::getApprovalId, plan.getApprovalId())
+                        .eq(PubPublishPlanEntity::getStatus, PublishStatus.PENDING_APPROVAL.name())
+                        .ne(PubPublishPlanEntity::getId, planId));
+                if (sharedSiblings != null && sharedSiblings > 0L) {
+                    throw new DomainException(HttpStatus.CONFLICT,
+                            "发布单 #" + planId + " 已绑定共享批次审批 #" + plan.getApprovalId()
+                                    + "，禁止单独撤销；请前往审批中心撤回该审批单或执行整批撤销");
+                }
+            }
+            int updated = publishPlanMapper.update(null, Wrappers.<PubPublishPlanEntity>lambdaUpdate()
+                    .set(PubPublishPlanEntity::getStatus, PublishStatus.CANCELLED.name())
+                    .set(PubPublishPlanEntity::getUpdatedBy, ctx.actorId())
+                    .eq(PubPublishPlanEntity::getTenantId, ctx.tenantId())
+                    .eq(PubPublishPlanEntity::getWorkspaceId, RoleGuard.DEFAULT_WORKSPACE_ID)
+                    .eq(PubPublishPlanEntity::getId, planId)
+                    .in(PubPublishPlanEntity::getStatus, CANCELLABLE_STATUSES));
+            if (updated == 0) {
+                throw new DomainException(HttpStatus.CONFLICT, "当前状态的发布单不允许撤销");
+            }
+            if (plan.getApprovalId() != null && PublishStatus.PENDING_APPROVAL.name().equals(plan.getStatus())) {
+                governanceService.cancelPendingApprovalIfBound(ctx, plan.getApprovalId(), "发布单 #" + planId + " 已撤销");
+            }
+            auditWriter.recordAudit(ctx.tenantId(), plan.getWorkspaceId(), ctx.actorId(), "CANCEL_PUBLISH_PLAN",
+                    "PUBLISH_PLAN", String.valueOf(planId), plan.getStatus(), PublishStatus.CANCELLED.name(), null);
+            return publishAndAuditService.getPublishPlan(ctx.tenantId(), planId);
+        });
     }
 
     public List<TargetLockView> listTargetLocks(long tenantId) {
@@ -504,7 +596,6 @@ public class AutoExecuteService {
                 .toList();
     }
 
-    @Transactional
     public void clearQuarantine(RequestContext ctx, long lockId, String reason) {
         RoleGuard.requireAny(ctx, RoleGuard.TENANT_ADMIN, RoleGuard.WORKSPACE_ADMIN);
         if (reason == null || reason.isBlank()) {
@@ -528,6 +619,7 @@ public class AutoExecuteService {
         if (ds.physicalInstanceId() != physicalInstanceId) {
             throw new DomainException(HttpStatus.CONFLICT, "数据源物理实例已变化，无法核查原发布目标");
         }
+        // Perform remote JDBC checks OUTSIDE any local DB transaction to avoid holding connections/locks across network I/O
         boolean activeDdl;
         try {
             activeDdl = introspector.hasActiveDdlOnTable(ds.host(), ds.port(), ds.username(), ds.password(), physicalDb, tableName);
@@ -545,25 +637,30 @@ public class AutoExecuteService {
             throw new DomainException(HttpStatus.BAD_GATEWAY,
                     "解除隔离前重新采集目标表结构失败（INTROSPECTION_UNKNOWN）：" + fresh.errorMessage());
         }
-        publishAndAuditService.recordLiveSnapshot(ctx.tenantId(), physicalInstanceId, datasourceId, targetKey, fresh);
 
-        targetLockMapper.delete(Wrappers.<PubTargetLockEntity>lambdaQuery()
-                .eq(PubTargetLockEntity::getTenantId, ctx.tenantId())
-                .eq(PubTargetLockEntity::getId, lockId)
-                .eq(PubTargetLockEntity::getLockState, "QUARANTINED"));
-        auditWriter.recordAudit(ctx.tenantId(), workspaceId, ctx.actorId(), "CLEAR_QUARANTINE_LOCK",
-                "TARGET_LOCK", String.valueOf(lockId), "QUARANTINED (" + targetKey + ")",
-                "RELEASED (" + fresh.state() + " / " + fresh.schemaHash() + ")", reason.trim());
+        transaction.executeWithoutResult(status -> {
+            publishAndAuditService.recordLiveSnapshot(ctx.tenantId(), physicalInstanceId, datasourceId, targetKey, fresh);
+            int deleted = targetLockMapper.delete(Wrappers.<PubTargetLockEntity>lambdaQuery()
+                    .eq(PubTargetLockEntity::getTenantId, ctx.tenantId())
+                    .eq(PubTargetLockEntity::getId, lockId)
+                    .eq(PubTargetLockEntity::getLockState, "QUARANTINED"));
+            if (deleted == 0) {
+                throw new DomainException(HttpStatus.CONFLICT, "隔离锁状态已变更，请刷新后重试");
+            }
+            auditWriter.recordAudit(ctx.tenantId(), workspaceId, ctx.actorId(), "CLEAR_QUARANTINE_LOCK",
+                    "TARGET_LOCK", String.valueOf(lockId), "QUARANTINED (" + targetKey + ")",
+                    "RELEASED (" + fresh.state() + " / " + fresh.schemaHash() + ")", reason.trim());
+        });
     }
 
     private int transitionReadyPlan(RequestContext ctx, long planId, String nextStatus) {
         return publishPlanMapper.update(null, Wrappers.<PubPublishPlanEntity>lambdaUpdate()
                 .set(PubPublishPlanEntity::getStatus, nextStatus)
-                .set(PubPublishPlanEntity::getExecMode, "AUTO")
+                .set(PubPublishPlanEntity::getExecMode, "DIRECT_EXEC")
                 .set(PubPublishPlanEntity::getUpdatedBy, ctx.actorId())
                 .eq(PubPublishPlanEntity::getTenantId, ctx.tenantId())
                 .eq(PubPublishPlanEntity::getId, planId)
-                .eq(PubPublishPlanEntity::getStatus, "READY"));
+                .eq(PubPublishPlanEntity::getStatus, PublishStatus.READY.name()));
     }
 
     private void requireOwnedLock(long planId, String owner) {

@@ -56,6 +56,7 @@ public class PublishAndAuditController {
     public record BatchPlanIdsReq(@NotNull List<Long> planIds) {}
     public record RunAuditReq(@NotNull Long modelTableId, @NotNull Long environmentId) {}
     public record BatchAuditReq(@NotNull Long environmentId, Long subjectAreaId) {}
+    public record MetadataAdvanceReq(@NotNull Long modelTableId, @NotNull Integer modelVersionNo, @NotNull Long environmentId) {}
     public record ExecuteReq(boolean confirmHighRisk) {}
     public record ClearQuarantineReq(String reason) {}
 
@@ -101,6 +102,16 @@ public class PublishAndAuditController {
     @GetMapping("/publish/deployments")
     public List<EnvDeploymentView> listDeployments(HttpServletRequest req, @RequestParam(defaultValue = "1") long workspaceId) {
         return service.listDeployments(RequestContext.from(req).tenantId(), workspaceId);
+    }
+
+    @PostMapping("/publish/deployments/metadata-advance")
+    public EnvDeploymentView advanceMetadataOnlyDeployment(HttpServletRequest req,
+                                                           @RequestParam(defaultValue = "1") long workspaceId,
+                                                           @Valid @RequestBody MetadataAdvanceReq body) {
+        RequestContext ctx = RequestContext.from(req);
+        RoleGuard.requireAny(ctx, RoleGuard.TENANT_ADMIN, RoleGuard.WORKSPACE_ADMIN, RoleGuard.DW_DEVELOPER);
+        RoleGuard.requireSingleWorkspaceBoundary(workspaceId);
+        return service.advanceMetadataOnlyDeployment(ctx, workspaceId, body.modelTableId(), body.modelVersionNo(), body.environmentId());
     }
 
     @GetMapping("/publish/plans")

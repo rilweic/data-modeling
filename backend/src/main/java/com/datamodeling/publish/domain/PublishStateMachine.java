@@ -131,14 +131,32 @@ public class PublishStateMachine {
             int currentEnvMappingVersion,
             String newVersionSchemaHash
     ) {
+        int assumedTargetVer = currentDeploymentOrNull == null ? 1 : currentDeploymentOrNull.deployedVersionNo() + 1;
+        return checkMetadataOnlyAdvance(currentDeploymentOrNull, currentEnvMappingVersion, newVersionSchemaHash, assumedTargetVer);
+    }
+
+    public MetadataSyncEligibility checkMetadataOnlyAdvance(
+            EnvDeploymentState currentDeploymentOrNull,
+            int currentEnvMappingVersion,
+            String newVersionSchemaHash,
+            int targetModelVersionNo
+    ) {
         if (currentDeploymentOrNull == null) {
             return new MetadataSyncEligibility(false, "Environment has never been deployed; cannot create deployment from METADATA_ONLY change");
+        }
+        if (targetModelVersionNo < currentDeploymentOrNull.deployedVersionNo()) {
+            return new MetadataSyncEligibility(false,
+                    "Target model version v" + targetModelVersionNo + " is older than deployed version v"
+                            + currentDeploymentOrNull.deployedVersionNo() + "; metadata advance does not allow rollback");
         }
         if (currentDeploymentOrNull.envMappingVersion() != currentEnvMappingVersion) {
             return new MetadataSyncEligibility(false, "Environment DB mapping changed since last deployment; requires full verification");
         }
         if (!Objects.equals(currentDeploymentOrNull.deployedSchemaHash(), newVersionSchemaHash)) {
             return new MetadataSyncEligibility(false, "Deployed physical schema hash differs from new model version; requires DDL publish");
+        }
+        if (targetModelVersionNo == currentDeploymentOrNull.deployedVersionNo()) {
+            return new MetadataSyncEligibility(true, "Environment is already deployed at version v" + targetModelVersionNo + " (idempotent)");
         }
         return new MetadataSyncEligibility(true, "Schema hash and mapping match; eligible for audited metadata pointer advance");
     }

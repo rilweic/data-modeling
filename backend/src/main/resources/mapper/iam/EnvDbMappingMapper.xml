@@ -20,7 +20,8 @@
             physical_schema = #{physicalSchema},
             mapping_version = mapping_version + 1,
             updated_by = #{updatedBy}
-        WHERE id = #{id}
+        WHERE tenant_id = #{tenantId}
+          AND id = #{id}
     </update>
 
     <select id="selectMappingVersionForUpdate" resultType="java.lang.Integer">

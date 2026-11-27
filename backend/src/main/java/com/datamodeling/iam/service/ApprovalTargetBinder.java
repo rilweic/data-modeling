@@ -20,4 +20,8 @@ public interface ApprovalTargetBinder {
     void bindOnCreate(long tenantId, long workspaceId, String resourceType, String resourceId, long approvalId, String actorId);
 
     void onDecided(long tenantId, long workspaceId, long approvalId, boolean approved, String actorId);
+
+    default void onWithdrawn(long tenantId, long workspaceId, long approvalId, String actorId) {
+        // Optional hook for domain resources that transition on approval withdrawal (e.g. PENDING_APPROVAL -> CANCELLED)
+    }
 }

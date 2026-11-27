@@ -601,6 +601,16 @@ public class ModelingService {
 
     @Transactional
     public ModelVersionSnapshot publishVersion(RequestContext ctx, long modelTableId) {
+        return publishVersionInternal(ctx, modelTableId, false);
+    }
+
+    @Transactional
+    public ModelVersionSnapshot publishMetadataOnlyVersion(RequestContext ctx, long modelTableId) {
+        return publishVersionInternal(ctx, modelTableId, true);
+    }
+
+    private ModelVersionSnapshot publishVersionInternal(RequestContext ctx, long modelTableId, boolean requireMetadataOnly) {
+        RoleGuard.requireAny(ctx, RoleGuard.TENANT_ADMIN, RoleGuard.WORKSPACE_ADMIN, RoleGuard.DW_DEVELOPER);
         ModelDraftView draft = getDraft(ctx.tenantId(), modelTableId);
         if (draft.columns().isEmpty()) {
             throw new DomainException(HttpStatus.BAD_REQUEST, "Cannot publish a model table with 0 columns");
@@ -624,9 +634,14 @@ public class ModelingService {
                         "当前草稿与最新定版 v" + prevVer + " 完全一致，无任何变更，无需重复定版");
             }
             if (Objects.equals(prev.canonicalSchemaHash(), schemaHash)
-                    && Objects.equals(safe(prev.dbComment()), safe(draft.dbComment()))) {
+                    && Objects.equals(safe(prev.dbComment()), safe(draft.dbComment()))
+                    && !hasColumnDbCommentChange(prev.columns(), draft.columns())) {
                 changeType = "METADATA_ONLY";
             }
+        }
+        if (requireMetadataOnly && (prevVer == 0 || !"METADATA_ONLY".equals(changeType))) {
+            throw new DomainException(HttpStatus.CONFLICT,
+                    "草稿包含物理结构或物理注释变更，无法作为 METADATA_ONLY 版本自动定版");
         }
 
         MdlTableVersionEntity verEntity = new MdlTableVersionEntity();
@@ -870,46 +885,80 @@ public class ModelingService {
         if (allowedColNames == null || allowedColNames.isEmpty()) {
             return false;
         }
-        Set<String> normalizedAllowed = new HashSet<>();
+        Map<String, Boolean> colMode = new LinkedHashMap<>();
         for (String name : allowedColNames) {
-            if (name != null) normalizedAllowed.add(name.trim().toLowerCase(Locale.ROOT));
+            if (name != null) {
+                colMode.put(name, Boolean.FALSE);
+            }
+        }
+        return applyStandardUpgradeToDraft(ctx, modelTableId, dataElementId, colMode, newVersionNo, newLengthVal, newScaleVal);
+    }
+
+    /**
+     * Applies a safe data-element version upgrade ONLY to the explicitly approved (non-breaking)
+     * columns on a model table draft. Columns marked {@code metadataOnly = true} update ONLY
+     * {@code dataElementVersion} and never mutate physical type/length/scale.
+     */
+    @Transactional
+    public boolean applyStandardUpgradeToDraft(RequestContext ctx, long modelTableId, long dataElementId,
+                                               Map<String, Boolean> allowedColMetadataOnly, int newVersionNo,
+                                               Integer newLengthVal, Integer newScaleVal) {
+        if (allowedColMetadataOnly == null || allowedColMetadataOnly.isEmpty()) {
+            return false;
+        }
+        Map<String, Boolean> normalizedAllowed = new HashMap<>();
+        for (Map.Entry<String, Boolean> e : allowedColMetadataOnly.entrySet()) {
+            if (e.getKey() != null) {
+                normalizedAllowed.put(e.getKey().trim().toLowerCase(Locale.ROOT), Boolean.TRUE.equals(e.getValue()));
+            }
         }
         ModelDraftView draft = getDraft(ctx.tenantId(), modelTableId);
         boolean modified = false;
         List<ModelColumnInput> nextCols = new ArrayList<>();
         for (ModelColumnInput col : draft.columns()) {
             String colNorm = col.colName() == null ? "" : col.colName().trim().toLowerCase(Locale.ROOT);
-            if (normalizedAllowed.contains(colNorm)
+            if (normalizedAllowed.containsKey(colNorm)
                     && Objects.equals(col.dataElementId(), dataElementId)
                     && (col.dataElementVersion() == null || col.dataElementVersion() < newVersionNo)) {
-                // Never silently shrink a column that already had a wider override (e.g. 200 vs new 150)
-                Integer safeLen = col.lengthVal();
-                if (newLengthVal != null && (safeLen == null || newLengthVal > safeLen)) {
-                    safeLen = newLengthVal;
-                }
-                Integer safeScale = col.scaleVal();
-                if (newScaleVal != null && (safeScale == null || newScaleVal > safeScale)) {
-                    safeScale = newScaleVal;
-                }
+                boolean metadataOnly = Boolean.TRUE.equals(normalizedAllowed.get(colNorm));
                 String physicalType = col.physicalType();
-                String rawType = buildRawMysqlType(col);
-                String baseType = extractBaseType(rawType);
-                if ("decimal".equals(baseType) || "numeric".equals(baseType)) {
-                    int[] args = parseEffectiveTypeArgs(rawType, col.lengthVal(), col.scaleVal());
-                    int oldPrecision = args[0] < 0 ? 10 : args[0];
-                    int oldScale = Math.max(0, args[1]);
-                    int targetScale = newScaleVal == null ? 0 : newScaleVal;
-                    int targetPrecision = newLengthVal == null ? 10 : newLengthVal;
-                    safeScale = Math.max(oldScale, targetScale);
-                    long precision = (long) Math.max(oldPrecision - oldScale, targetPrecision - targetScale) + safeScale;
-                    if (precision > 65 || safeScale > 30) {
-                        throw new DomainException(HttpStatus.CONFLICT, "字段 " + col.colName()
-                                + " 保留现有整数与小数容量会超出 MySQL DECIMAL 上限，请人工调整");
+                Integer safeLen = col.lengthVal();
+                Integer safeScale = col.scaleVal();
+                if (!metadataOnly) {
+                    // Never silently shrink a column that already had a wider override (e.g. 200 vs new 150)
+                    if (newLengthVal != null && (safeLen == null || newLengthVal > safeLen)) {
+                        safeLen = newLengthVal;
                     }
-                    safeLen = (int) precision;
-                    if (physicalType.contains("(") || "numeric".equals(baseType)) {
-                        physicalType = physicalType.replaceFirst("\\([^)]*\\)", "");
-                        physicalType = physicalType.replaceFirst("(?i)^(decimal|numeric)", "$1(" + safeLen + "," + safeScale + ")");
+                    if (newScaleVal != null && (safeScale == null || newScaleVal > safeScale)) {
+                        safeScale = newScaleVal;
+                    }
+                    String rawType = buildRawMysqlType(col);
+                    String baseType = extractBaseType(rawType);
+                    if ("decimal".equals(baseType) || "numeric".equals(baseType)) {
+                        int[] args = parseEffectiveTypeArgs(rawType, col.lengthVal(), col.scaleVal());
+                        int oldPrecision = args[0] < 0 ? 10 : args[0];
+                        int oldScale = Math.max(0, args[1]);
+                        int targetScale = newScaleVal == null ? 0 : newScaleVal;
+                        int targetPrecision = newLengthVal == null ? 10 : newLengthVal;
+                        safeScale = Math.max(oldScale, targetScale);
+                        long precision = (long) Math.max(oldPrecision - oldScale, targetPrecision - targetScale) + safeScale;
+                        if (precision > 65 || safeScale > 30) {
+                            throw new DomainException(HttpStatus.CONFLICT, "字段 " + col.colName()
+                                    + " 保留现有整数与小数容量会超出 MySQL DECIMAL 上限，请人工调整");
+                        }
+                        safeLen = (int) precision;
+                        if (physicalType.contains("(") || "numeric".equals(baseType)) {
+                            physicalType = physicalType.replaceFirst("\\([^)]*\\)", "");
+                            physicalType = physicalType.replaceFirst("(?i)^(decimal|numeric)", "$1(" + safeLen + "," + safeScale + ")");
+                        }
+                    } else if (safeLen != null && Set.of("varchar", "char", "varbinary", "binary", "datetime", "timestamp").contains(baseType)) {
+                        int[] args = parseEffectiveTypeArgs(rawType, col.lengthVal(), col.scaleVal());
+                        if (args[0] > safeLen) {
+                            safeLen = args[0];
+                        }
+                        if (physicalType.contains("(")) {
+                            physicalType = physicalType.replaceFirst("\\([^)]*\\)", "(" + safeLen + ")");
+                        }
                     }
                 }
                 nextCols.add(new ModelColumnInput(
@@ -1065,6 +1114,23 @@ public class ModelingService {
                 e.getId(), e.getCode(), e.getName(), e.getEnforcementLevel(),
                 e.getNamingTemplate(), Boolean.TRUE.equals(e.getRequireWordRoot())
         );
+    }
+
+    private static boolean hasColumnDbCommentChange(List<ModelColumnInput> prevCols, List<ModelColumnInput> draftCols) {
+        if (prevCols.size() != draftCols.size()) {
+            return true;
+        }
+        Map<String, String> prevComments = new HashMap<>(prevCols.size());
+        for (ModelColumnInput c : prevCols) {
+            prevComments.put(safe(c.colName()).trim().toLowerCase(Locale.ROOT), safe(c.dbComment()));
+        }
+        for (ModelColumnInput c : draftCols) {
+            String key = safe(c.colName()).trim().toLowerCase(Locale.ROOT);
+            if (!prevComments.containsKey(key) || !Objects.equals(prevComments.get(key), safe(c.dbComment()))) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static String safe(String s) {

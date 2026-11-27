@@ -3,6 +3,7 @@ package com.datamodeling.publish.service;
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import com.datamodeling.common.GlobalExceptionHandler.DomainException;
 import com.datamodeling.iam.service.ApprovalTargetBinder;
+import com.datamodeling.publish.domain.PublishStateMachine.PublishStatus;
 import com.datamodeling.publish.mapper.PubPublishPlanMapper;
 import com.datamodeling.publish.model.entity.PubPublishPlanEntity;
 import org.springframework.http.HttpStatus;
@@ -60,7 +61,12 @@ public class PublishApprovalBinder implements ApprovalTargetBinder {
 
     @Override
     public void onDecided(long tenantId, long workspaceId, long approvalId, boolean approved, String actorId) {
-        String nextPlanStatus = approved ? "READY" : "REJECTED";
+        String nextPlanStatus = approved ? PublishStatus.READY.name() : PublishStatus.REJECTED.name();
         publishPlanMapper.releasePlansByApproval(tenantId, workspaceId, approvalId, nextPlanStatus, actorId);
+    }
+
+    @Override
+    public void onWithdrawn(long tenantId, long workspaceId, long approvalId, String actorId) {
+        publishPlanMapper.releasePlansByApproval(tenantId, workspaceId, approvalId, PublishStatus.CANCELLED.name(), actorId);
     }
 }

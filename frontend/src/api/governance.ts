@@ -51,6 +51,8 @@ export const governanceApi = {
     apiRequest<ApprovalView>('/api/v1/approvals', { method: 'POST', body: JSON.stringify(payload) }),
   decideApproval: (id: number, approve: boolean, comment?: string) =>
     apiRequest<ApprovalView>(`/api/v1/approvals/${id}/decide`, { method: 'POST', body: JSON.stringify({ approve, comment }) }),
+  withdrawApproval: (id: number, reason?: string) =>
+    apiRequest<ApprovalView>(`/api/v1/approvals/${id}/withdraw`, { method: 'POST', body: JSON.stringify({ reason }) }),
   listAuditLogs: () => apiRequest<AuditLogView[]>('/api/v1/audit/logs'),
   listUsers: () => apiRequest<UserSummaryView[]>('/api/v1/iam/users'),
   createUser: (payload: { username: string; displayName: string; password: string; roleCode: string }) =>
