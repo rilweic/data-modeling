@@ -73,7 +73,8 @@ public class ModelingController {
             String tableType,
             String bizDescription,
             String dbComment,
-            @NotNull List<ModelColumnInput> columns
+            @NotNull List<ModelColumnInput> columns,
+            List<ModelIndexInput> indexes
     ) {}
 
     public record SaveModelDraftReq(
@@ -85,7 +86,8 @@ public class ModelingController {
             String bizDescription,
             String dbComment,
             @NotNull Integer lockVersion,
-            @NotNull List<ModelColumnInput> columns
+            @NotNull List<ModelColumnInput> columns,
+            List<ModelIndexInput> indexes
     ) {}
 
     public record CreateSubjectAreaReq(Long parentId, @NotBlank String code, @NotBlank String name, String ownerId) {}
@@ -151,7 +153,8 @@ public class ModelingController {
         RoleGuard.requireAny(ctx, RoleGuard.TENANT_ADMIN, RoleGuard.WORKSPACE_ADMIN, RoleGuard.DW_DEVELOPER);
         return modelingService.createModelTable(ctx, workspaceId,
                 body.subjectAreaId(), body.layerId(), body.logicalDbName(), body.tableName(), body.cnName(),
-                body.tableType(), body.bizDescription(), body.dbComment(), body.columns());
+                body.tableType(), body.bizDescription(), body.dbComment(), body.columns(),
+                body.indexes() == null ? List.of() : body.indexes());
     }
 
     @GetMapping("/tables/{id}/draft")
@@ -165,7 +168,8 @@ public class ModelingController {
         RoleGuard.requireAny(ctx, RoleGuard.TENANT_ADMIN, RoleGuard.WORKSPACE_ADMIN, RoleGuard.DW_DEVELOPER);
         return modelingService.saveDraft(ctx, id, body.subjectAreaId(), body.layerId(),
                 body.tableName(), body.cnName(), body.tableType(), body.bizDescription(), body.dbComment(),
-                body.lockVersion(), body.columns());
+                body.lockVersion(), body.columns(),
+                body.indexes() == null ? List.of() : body.indexes());
     }
 
     @PostMapping("/tables/{id}/publish")

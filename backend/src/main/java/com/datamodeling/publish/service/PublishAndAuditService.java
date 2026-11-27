@@ -335,7 +335,8 @@ public class PublishAndAuditService {
                 }
 
                 ensureNoUnmanagedIndexes(live);
-                CanonicalTableSchema targetSchema = modelingService.toCanonicalSchema(ver.tableName(), ver.dbComment(), ver.columns());
+                CanonicalTableSchema targetSchema = modelingService.toCanonicalSchema(
+                        ver.tableName(), ver.dbComment(), ver.columns(), ver.indexes());
                 DiffPlan diff = mysql8Dialect.planDiff(mapping.physicalSchema(), live.schema(), targetSchema);
                 if (diff.statements().isEmpty()) {
                     noChange++;
@@ -418,7 +419,8 @@ public class PublishAndAuditService {
         }
 
         ensureNoUnmanagedIndexes(live);
-        CanonicalTableSchema targetSchema = modelingService.toCanonicalSchema(ver.tableName(), ver.dbComment(), ver.columns());
+        CanonicalTableSchema targetSchema = modelingService.toCanonicalSchema(
+                ver.tableName(), ver.dbComment(), ver.columns(), ver.indexes());
         DiffPlan diff = mysql8Dialect.planDiff(mapping.physicalSchema(), live.schema(), targetSchema);
 
         if (skipIfNoDiff && diff.statements().isEmpty()) {
@@ -480,14 +482,6 @@ public class PublishAndAuditService {
             throw new DomainException(HttpStatus.CONFLICT,
                     "目标表存在非受管索引（" + String.join("、", live.unmanagedIndexes())
                             + "），已阻止生成可能连带破坏索引的物化单");
-        }
-        ensureNoUnmanagedIndexes(live.schema());
-    }
-
-    static void ensureNoUnmanagedIndexes(CanonicalTableSchema live) {
-        if (live != null && live.secondaryIndexes() != null && !live.secondaryIndexes().isEmpty()) {
-            throw new DomainException(HttpStatus.CONFLICT,
-                    "目标表存在二级索引，当前模型尚不支持管理索引，已阻止生成可能删除索引的发布单");
         }
     }
 
@@ -774,12 +768,10 @@ public class PublishAndAuditService {
             PublishPlanView p = getPublishPlan(ctx.tenantId(), id, true);
             String st = p.status();
             if (PublishStatus.READY.name().equals(st)) {
-                rejectLegacyIndexDrops(ctx.tenantId(), id);
                 requireApprovedIfRequired(ctx.tenantId(), id);
                 readyToTransition.add(id);
                 validated.add(p);
             } else if (PublishStatus.EXPORTED.name().equals(st) || PublishStatus.VERIFY_FAILED.name().equals(st)) {
-                rejectLegacyIndexDrops(ctx.tenantId(), id);
                 requireApprovedIfRequired(ctx.tenantId(), id);
                 validated.add(p);
             } else if (PublishStatus.PENDING_APPROVAL.name().equals(st) || "NEEDS_APPROVAL".equals(st) || PublishStatus.REJECTED.name().equals(st)) {
@@ -787,8 +779,6 @@ public class PublishAndAuditService {
             } else if (PublishStatus.SUCCEEDED.name().equals(st)
                     || PublishStatus.VERIFIED_SUCCEEDED.name().equals(st)
                     || PublishStatus.VERIFIED_STALE.name().equals(st)) {
-                // Historical completed plans still must pass legacy DROP INDEX check before SQL re-export
-                rejectLegacyIndexDrops(ctx.tenantId(), id);
                 validated.add(p);
             }
             // CANCELLED / FAILED / EXECUTION_UNKNOWN / EXECUTING are intentionally excluded
@@ -870,7 +860,6 @@ public class PublishAndAuditService {
 
     @Transactional
     public PublishPlanView exportPlan(RequestContext ctx, long planId) {
-        rejectLegacyIndexDrops(ctx.tenantId(), planId);
         requireApprovedIfRequired(ctx.tenantId(), planId);
         int updated = publishPlanMapper.update(null, Wrappers.<PubPublishPlanEntity>lambdaUpdate()
                 .set(PubPublishPlanEntity::getStatus, "EXPORTED")
@@ -926,14 +915,6 @@ public class PublishAndAuditService {
     long recordLiveSnapshot(long tenantId, long physicalInstanceId, long datasourceId,
                             String targetKey, IntrospectResult live) {
         return saveLiveSnapshot(tenantId, physicalInstanceId, datasourceId, targetKey, live);
-    }
-
-    void rejectLegacyIndexDrops(long tenantId, long planId) {
-        int count = publishStatementMapper.countLegacyIndexDrops(tenantId, planId);
-        if (count > 0) {
-            throw new DomainException(HttpStatus.CONFLICT,
-                    "该发布单包含可能误删线上索引的旧脚本，请取消后重新生成");
-        }
     }
 
     public VerificationOutcome verifyManualExecution(RequestContext ctx, long planId) {

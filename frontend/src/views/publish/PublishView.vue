@@ -76,6 +76,17 @@ function summarizeDdl(sql: string): DiffSummaryItem[] {
   for (const m of normalized.matchAll(/DROP\s+COLUMN\s+`?([a-zA-Z0-9_]+)`?/gi)) {
     items.push({ kind: 'drop', badge: '- 删除字段', text: `删除字段 ${m[1]}（不可逆数据风险）` })
   }
+  for (const m of normalized.matchAll(/ADD\s+(UNIQUE\s+)?INDEX\s+`?([a-zA-Z0-9_]+)`?\s*\(([^)]+)\)/gi)) {
+    const isUniq = Boolean(m[1])
+    items.push({
+      kind: 'add',
+      badge: isUniq ? '+ 唯一索引' : '+ 二级索引',
+      text: `${m[2]} (${m[3].replace(/`/g, '')})`,
+    })
+  }
+  for (const m of normalized.matchAll(/DROP\s+INDEX\s+`?([a-zA-Z0-9_]+)`?/gi)) {
+    items.push({ kind: 'drop', badge: '- 删除索引', text: `删除二级索引 ${m[1]}` })
+  }
   if (!items.length && /COMMENT\s*=/i.test(normalized)) {
     items.push({ kind: 'modify', badge: '~ 更新注释', text: '更新表级物理注释' })
   }

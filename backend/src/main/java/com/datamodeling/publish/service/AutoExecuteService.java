@@ -333,7 +333,6 @@ public class AutoExecuteService {
             RoleGuard.requireAny(ctx, RoleGuard.TENANT_ADMIN, RoleGuard.WORKSPACE_ADMIN, RoleGuard.DW_DEVELOPER);
         }
 
-        publishAndAuditService.rejectLegacyIndexDrops(ctx.tenantId(), planId);
         publishAndAuditService.requireApprovedIfRequired(ctx.tenantId(), planId);
 
         if (EnvironmentService.MODE_CONTROLLED_EXPORT_ONLY.equalsIgnoreCase(controlMode)) {
@@ -414,14 +413,12 @@ public class AutoExecuteService {
             IntrospectResult preflight = introspector.introspectTable(
                     frozenDs.host(), frozenDs.port(), frozenDs.username(), frozenDs.password(),
                     currentMapping.physicalSchema(), ver.tableName(), frozenDs.caseSensitivityMode());
-            boolean hasUnmanaged = (preflight.unmanagedIndexes() != null && !preflight.unmanagedIndexes().isEmpty())
-                    || (preflight.schema() != null && preflight.schema().secondaryIndexes() != null
-                        && !preflight.schema().secondaryIndexes().isEmpty());
+            boolean hasUnmanaged = preflight.unmanagedIndexes() != null && !preflight.unmanagedIndexes().isEmpty();
             if (preflight.state() == IntrospectState.INTROSPECTION_UNKNOWN
                     || hasUnmanaged
                     || !Objects.equals(preflight.schemaHash(), baselineHash)) {
                 String preflightReason = hasUnmanaged
-                        ? "Pre-flight detected unmanaged/secondary indexes on target table"
+                        ? "Pre-flight detected unmanaged indexes (FULLTEXT/SPATIAL/FUNCTIONAL) on target table"
                         : "Pre-flight fingerprint mismatch";
                 int marked = transitionReadyPlan(ctx, planId, "PREFLIGHT_FAILED");
                 safeToReleaseLock = true;

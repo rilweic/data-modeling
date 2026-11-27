@@ -18,6 +18,8 @@ import com.datamodeling.iam.service.GovernanceAndUserService;
 import com.datamodeling.modeling.service.ModelingService;
 import com.datamodeling.modeling.service.ModelingService.ModelColumnInput;
 import com.datamodeling.modeling.service.ModelingService.ModelDraftView;
+import com.datamodeling.modeling.service.ModelingService.ModelIndexColumnInput;
+import com.datamodeling.modeling.service.ModelingService.ModelIndexInput;
 import com.datamodeling.modeling.service.ReverseAndRelationService;
 import com.datamodeling.publish.mapper.PubPublishPlanMapper;
 import com.datamodeling.publish.mapper.PubPublishStatementMapper;
@@ -486,42 +488,106 @@ class MybatisPlusMigrationVerificationTest {
                 .isInstanceOf(DomainException.class)
                 .hasMessageContaining("不支持导出");
 
-        // 6. Historical SUCCEEDED plan with legacy DROP INDEX MUST still be blocked by exportPlansBatch
-        PubPublishPlanEntity legacySucceeded = new PubPublishPlanEntity();
-        legacySucceeded.setTenantId(1L);
-        legacySucceeded.setWorkspaceId(1L);
-        legacySucceeded.setPlanType("NORMAL");
-        legacySucceeded.setModelTableId(888893L);
-        legacySucceeded.setModelVersionNo(1);
-        legacySucceeded.setEnvironmentId(1L);
-        legacySucceeded.setEnvMappingVersion(1);
-        legacySucceeded.setBaseDeploymentRevision(0);
-        legacySucceeded.setPhysicalInstanceId(888893L);
-        legacySucceeded.setDatasourceId(888893L);
-        legacySucceeded.setCanonicalTargetKey("mysql://ws1_db/legacy_drop_tbl");
-        legacySucceeded.setBaselineSnapshotId(1L);
-        legacySucceeded.setTargetSchemaHash("h7");
-        legacySucceeded.setMaxDataRisk("SAFE");
-        legacySucceeded.setMaxRuntimeImpact("INSTANT");
-        legacySucceeded.setExecMode("EXPORT_MANUAL");
-        legacySucceeded.setStatus("SUCCEEDED");
-        legacySucceeded.setCreatedBy("ws1-user");
-        legacySucceeded.setUpdatedBy("ws1-user");
-        publishPlanMapper.insert(legacySucceeded);
+        // 6. Managed B-Tree DROP INDEX in a completed/exported plan is now permitted (secondary indexes are managed)
+        PubPublishPlanEntity managedDropPlan = new PubPublishPlanEntity();
+        managedDropPlan.setTenantId(1L);
+        managedDropPlan.setWorkspaceId(1L);
+        managedDropPlan.setPlanType("NORMAL");
+        managedDropPlan.setModelTableId(888893L);
+        managedDropPlan.setModelVersionNo(1);
+        managedDropPlan.setEnvironmentId(1L);
+        managedDropPlan.setEnvMappingVersion(1);
+        managedDropPlan.setBaseDeploymentRevision(0);
+        managedDropPlan.setPhysicalInstanceId(888893L);
+        managedDropPlan.setDatasourceId(888893L);
+        managedDropPlan.setCanonicalTargetKey("mysql://ws1_db/managed_drop_tbl");
+        managedDropPlan.setBaselineSnapshotId(1L);
+        managedDropPlan.setTargetSchemaHash("h7");
+        managedDropPlan.setMaxDataRisk("NONE");
+        managedDropPlan.setMaxRuntimeImpact("LOW");
+        managedDropPlan.setExecMode("EXPORT_MANUAL");
+        managedDropPlan.setStatus("SUCCEEDED");
+        managedDropPlan.setCreatedBy("ws1-user");
+        managedDropPlan.setUpdatedBy("ws1-user");
+        publishPlanMapper.insert(managedDropPlan);
 
-        PubPublishStatementEntity legacyDropStmt = new PubPublishStatementEntity();
-        legacyDropStmt.setTenantId(1L);
-        legacyDropStmt.setPublishPlanId(legacySucceeded.getId());
-        legacyDropStmt.setSeqNo(1);
-        legacyDropStmt.setDdlSql("ALTER TABLE `ws1_db`.`legacy_drop_tbl` DROP INDEX `idx_legacy`;");
-        legacyDropStmt.setDataRisk("SAFE");
-        legacyDropStmt.setRuntimeImpact("INSTANT");
-        legacyDropStmt.setStatus("SUCCEEDED");
-        publishStatementMapper.insert(legacyDropStmt);
+        PubPublishStatementEntity managedDropStmt = new PubPublishStatementEntity();
+        managedDropStmt.setTenantId(1L);
+        managedDropStmt.setPublishPlanId(managedDropPlan.getId());
+        managedDropStmt.setSeqNo(1);
+        managedDropStmt.setDdlSql("ALTER TABLE `ws1_db`.`managed_drop_tbl` DROP INDEX `idx_old`;");
+        managedDropStmt.setDataRisk("NONE");
+        managedDropStmt.setRuntimeImpact("LOW");
+        managedDropStmt.setStatus("SUCCEEDED");
+        publishStatementMapper.insert(managedDropStmt);
 
-        assertThatThrownBy(() -> publishService.exportPlansBatch(admin, List.of(legacySucceeded.getId())))
+        var exportedDrop = publishService.exportPlansBatch(admin, List.of(managedDropPlan.getId()));
+        assertThat(exportedDrop).singleElement()
+                .satisfies(p -> assertThat(p.statements().get(0).ddlSql()).contains("DROP INDEX `idx_old`"));
+    }
+
+    @Test
+    void managedBTreeSecondaryIndexesWorkEndToEndAcrossDraftSnapshotDdlAndValidation() {
+        RequestContext admin = new RequestContext(1L, "idx-admin", RoleGuard.TENANT_ADMIN);
+        ModelColumnInput pk = new ModelColumnInput(1, "id", "主键", "bigint", null, null,
+                false, false, true, false, "NONE", null, false, "", "主键", null, null, null, "");
+        ModelColumnInput userId = new ModelColumnInput(2, "user_id", "用户ID", "bigint", null, null,
+                false, false, false, false, "NONE", null, false, "", "用户ID", null, null, null, "");
+        ModelColumnInput bizNo = new ModelColumnInput(3, "biz_no", "业务号", "varchar", 128, null,
+                false, false, false, false, "NONE", null, false, "", "业务号", null, null, null, "");
+        ModelColumnInput statusCol = new ModelColumnInput(4, "status", "状态", "varchar", 32, null,
+                false, true, false, false, "NONE", null, false, "", "状态", null, null, null, "");
+
+        List<ModelIndexInput> v1Indexes = List.of(
+                new ModelIndexInput(1, "uk_biz_no", true, List.of(new ModelIndexColumnInput("biz_no", 64)), "业务号唯一"),
+                new ModelIndexInput(2, "idx_user_status", false,
+                        List.of(new ModelIndexColumnInput("user_id", null), new ModelIndexColumnInput("status", null)), "组合索引")
+        );
+
+        // Validation blocks non-existent column, reserved "primary", and duplicate names
+        assertThatThrownBy(() -> modelingService.createModelTable(admin, 1L, null, 1L,
+                "dw_idx", "ods_bad_idx", "错索引", "NORMAL", "", "", List.of(pk, userId),
+                List.of(new ModelIndexInput(1, "idx_ghost", false, List.of(new ModelIndexColumnInput("missing_col", null)), ""))))
                 .isInstanceOf(DomainException.class)
-                .hasMessageContaining("误删线上索引");
+                .hasMessageContaining("不存在的字段");
+        assertThatThrownBy(() -> modelingService.createModelTable(admin, 1L, null, 1L,
+                "dw_idx", "ods_bad_idx2", "错索引2", "NORMAL", "", "", List.of(pk, userId),
+                List.of(new ModelIndexInput(1, "PRIMARY", false, List.of(new ModelIndexColumnInput("user_id", null)), ""))))
+                .isInstanceOf(DomainException.class)
+                .hasMessageContaining("primary");
+
+        // Create & publish v1 with two B-Tree indexes
+        var draft = modelingService.createModelTable(admin, 1L, null, 1L,
+                "dw_idx", "ods_idx_order", "索引测试表", "NORMAL", "", "订单表",
+                List.of(pk, userId, bizNo, statusCol), v1Indexes);
+        assertThat(draft.indexes()).hasSize(2);
+
+        var v1 = modelingService.publishVersion(admin, draft.modelTableId());
+        assertThat(v1.indexes()).hasSize(2);
+        var ddlV1 = modelingService.previewCreateDdl(1L, draft.modelTableId(), 1);
+        assertThat(ddlV1.ddlSql()).contains("UNIQUE KEY `uk_biz_no` (`biz_no`(64))");
+        assertThat(ddlV1.ddlSql()).contains("KEY `idx_user_status` (`user_id`, `status`)");
+
+        // Update draft indexes (drop uk_biz_no, keep idx_user_status, add idx_status) -> DDL_CHANGE v2
+        var curDraft = modelingService.getDraft(1L, draft.modelTableId());
+        List<ModelIndexInput> v2Indexes = List.of(
+                new ModelIndexInput(1, "idx_user_status", false,
+                        List.of(new ModelIndexColumnInput("user_id", null), new ModelIndexColumnInput("status", null)), "组合索引"),
+                new ModelIndexInput(2, "idx_status", false, List.of(new ModelIndexColumnInput("status", null)), "状态查询")
+        );
+        modelingService.saveDraft(admin, draft.modelTableId(), curDraft.subjectAreaId(), curDraft.layerId(),
+                curDraft.tableName(), curDraft.cnName(), curDraft.tableType(), curDraft.bizDescription(),
+                curDraft.dbComment(), curDraft.lockVersion(), curDraft.columns(), v2Indexes);
+        assertThat(modelingService.hasUnpublishedChanges(1L, draft.modelTableId())).isTrue();
+
+        var v2 = modelingService.publishVersion(admin, draft.modelTableId());
+        assertThat(v2.changeType()).isEqualTo("DDL_CHANGE");
+        assertThat(v2.canonicalSchemaHash()).isNotEqualTo(v1.canonicalSchemaHash());
+        // Historical v1 snapshot MUST remain immutable with original 2 indexes
+        assertThat(modelingService.getVersion(1L, draft.modelTableId(), 1).indexes())
+                .extracting(ModelIndexInput::indexName).containsExactly("uk_biz_no", "idx_user_status");
+        assertThat(v2.indexes())
+                .extracting(ModelIndexInput::indexName).containsExactly("idx_user_status", "idx_status");
     }
 
     @Test

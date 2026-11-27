@@ -89,7 +89,7 @@
 | **列级** | `biz_description`（平台业务说明） | ❌ | ❌ | ❌ | 无 | 纯平台文档 |
 | **列级** | `col_order`（列物理顺序） | 建表时生效 | ❌ | ❌ | `INFO` | 列顺序不同不阻断核验，不因仅顺序差异生成重建 DDL |
 | **约束/索引** | `primary_key`（有序主键值列列表） | ✅ | ✅ | ✅ | `ERROR` | 顺序敏感（`(a,b) != (b,a)`） |
-| **约束/索引** | `secondary_indexes`（索引名、是否唯一、有序索引列及前缀长度） | 方言支持 / V1 建模暂未开放 | ✅ | ✅ | `ERROR` | 方言层已实现 B-Tree 索引 Diff；当前 V1 建模界面尚未提供二级索引编辑，为防误删存量索引，凡采集到任意二级索引（含 B-Tree、FULLTEXT、SPATIAL 及函数索引）的线上表均保守阻断生成物化单，待建模索引管理上线后放开 |
+| **约束/索引** | `secondary_indexes`（索引名、是否唯一、有序索引列及前缀长度） | ✅（B-Tree） | ✅ | ✅ | `ERROR` | 完整支持 B-Tree 普通/唯一二级索引的建模草稿、版本快照、逆向纳管、Diff/DDL 生成与线上核验；非受管索引（`FULLTEXT`、`SPATIAL`、函数索引）仍保守阻断生成与执行物化单 |
 | **约束/索引** | 数据库物理外键（`FOREIGN KEY`） | ❌ | ❌ | ❌ | `WARN`（发现存量外键时提示） | 数仓表默认不生成物理外键，表间关联仅存于 `mdl_table_relation` |
 
 > **V1 表级引擎/字符集边界**：V1 建模表默认统一采用 `InnoDB + utf8mb4 + utf8mb4_0900_ai_ci`，暂不在模型层开放自定义表引擎或字符集修改，故不生成表级 `ENGINE/CHARSET/COLLATE` 变更 DDL；采集到非 `InnoDB` 物理表时返回 `INTROSPECTION_UNKNOWN` 阻断受管发布。

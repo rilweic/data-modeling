@@ -144,7 +144,7 @@ public class ComplianceAuditService {
                         schemaDriftStatus = "DRIFTED";
                         findings.add("线上物理表结构与已部署版本 v" + envDeploy.deployedVersionNo() + " 不一致（-20 分）");
                         CanonicalTableSchema deployedCanonical = modelingService.toCanonicalSchema(
-                                deployedSnap.tableName(), deployedSnap.dbComment(), deployedSnap.columns());
+                                deployedSnap.tableName(), deployedSnap.dbComment(), deployedSnap.columns(), deployedSnap.indexes());
                         driftDiffs.addAll(summarizeSchemaDrift(deployedCanonical, live.schema()));
                     }
                 } else {
@@ -296,6 +296,23 @@ public class ComplianceAuditService {
         for (var ec : expected.columns()) {
             if (!liveMap.containsKey(ec.normalizedName())) {
                 diffs.add("线上缺失列：" + ec.normalizedName() + " (" + ec.canonicalType() + ")");
+            }
+        }
+        var expIdxMap = (expected.secondaryIndexes() == null ? List.<CanonicalTableSchema.CanonicalIndex>of() : expected.secondaryIndexes())
+                .stream().collect(Collectors.toMap(CanonicalTableSchema.CanonicalIndex::normalizedName, i -> i));
+        var liveIdxMap = (live.secondaryIndexes() == null ? List.<CanonicalTableSchema.CanonicalIndex>of() : live.secondaryIndexes())
+                .stream().collect(Collectors.toMap(CanonicalTableSchema.CanonicalIndex::normalizedName, i -> i));
+        for (var li : liveIdxMap.values()) {
+            var ei = expIdxMap.get(li.normalizedName());
+            if (ei == null) {
+                diffs.add("线上新增二级索引：" + li.normalizedName());
+            } else if (!ei.equals(li)) {
+                diffs.add("线上二级索引定义变化：" + li.normalizedName());
+            }
+        }
+        for (var ei : expIdxMap.values()) {
+            if (!liveIdxMap.containsKey(ei.normalizedName())) {
+                diffs.add("线上缺失二级索引：" + ei.normalizedName());
             }
         }
         return diffs;

@@ -11,6 +11,7 @@ import com.datamodeling.engine.mysql.Mysql8JdbcIntrospector.IntrospectResult;
 import com.datamodeling.engine.mysql.Mysql8JdbcIntrospector.PhysicalTableSummary;
 import com.datamodeling.engine.spi.CanonicalTableSchema;
 import com.datamodeling.engine.spi.CanonicalTableSchema.CanonicalColumn;
+import com.datamodeling.engine.spi.CanonicalTableSchema.CanonicalIndex;
 import com.datamodeling.engine.spi.EngineDialect.IntrospectState;
 import com.datamodeling.iam.service.EnvironmentService;
 import com.datamodeling.iam.service.EnvironmentService.DatasourceWithSecret;
@@ -23,6 +24,8 @@ import com.datamodeling.modeling.model.entity.MdlTableRelationEntity;
 import com.datamodeling.modeling.model.entity.MdlTableTargetLockEntity;
 import com.datamodeling.modeling.service.ModelingService.ModelColumnInput;
 import com.datamodeling.modeling.service.ModelingService.ModelDraftView;
+import com.datamodeling.modeling.service.ModelingService.ModelIndexColumnInput;
+import com.datamodeling.modeling.service.ModelingService.ModelIndexInput;
 import com.datamodeling.standards.domain.StandardModels.DataElementSummary;
 import com.datamodeling.standards.service.DataElementService;
 import org.springframework.http.HttpStatus;
@@ -181,11 +184,20 @@ public class ReverseAndRelationService {
             ));
         }
 
+        List<ModelIndexInput> indexes = new ArrayList<>();
+        int idxOrder = 1;
+        for (CanonicalIndex idx : (schema.secondaryIndexes() == null ? List.<CanonicalIndex>of() : schema.secondaryIndexes())) {
+            List<ModelIndexColumnInput> idxCols = idx.columns().stream()
+                    .map(ic -> new ModelIndexColumnInput(ic.normalizedColumnName(), ic.prefixLength()))
+                    .toList();
+            indexes.add(new ModelIndexInput(idxOrder++, idx.normalizedName(), idx.unique(), idxCols, ""));
+        }
+
         String cnName = (schema.dbComment() != null && !schema.dbComment().isBlank()) ? schema.dbComment() : tableName.trim();
         ModelDraftView draft = modelingService.createModelTable(
                 ctx, workspaceId, subjectAreaId, layerId,
                 logicalDbName.trim(), tableName.trim(), cnName, "NORMAL",
-                "逆向纳管自 " + targetKey, schema.dbComment(), cols
+                "逆向纳管自 " + targetKey, schema.dbComment(), cols, indexes
         );
 
         MdlTableTargetLockEntity lock = new MdlTableTargetLockEntity();

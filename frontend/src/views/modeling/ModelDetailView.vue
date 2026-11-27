@@ -119,6 +119,13 @@ const currentColumns = computed<ModelColumnInput[]>(() => {
   return draft.value?.columns ?? []
 })
 
+const currentIndexes = computed(() => {
+  if (sourceMode.value === 'latest' && latestVersion.value) {
+    return latestVersion.value.indexes ?? []
+  }
+  return draft.value?.indexes ?? []
+})
+
 const boundCount = computed(() => currentColumns.value.filter((c) => c.dataElementId != null).length)
 
 const envMappingRows = computed(() => {
@@ -419,6 +426,34 @@ onMounted(load)
               <template #default="{ row }">{{ row.bizDescription || '-' }}</template>
             </el-table-column>
           </el-table>
+
+          <div v-if="currentIndexes.length" style="margin-top: 16px">
+            <div style="font-size: 13px; font-weight: 600; margin-bottom: 8px; color: var(--el-text-color-primary)">
+              二级索引（B-Tree，共 {{ currentIndexes.length }} 个）
+            </div>
+            <el-table :data="currentIndexes" border size="small">
+              <el-table-column prop="indexName" label="索引名" min-width="180">
+                <template #default="{ row }"><code>{{ row.indexName }}</code></template>
+              </el-table-column>
+              <el-table-column label="类型" width="110">
+                <template #default="{ row }">
+                  <el-tag size="small" :type="row.uniqueFlag ? 'warning' : 'info'" effect="light">
+                    {{ row.uniqueFlag ? 'UNIQUE' : 'NORMAL' }}
+                  </el-tag>
+                </template>
+              </el-table-column>
+              <el-table-column label="索引列" min-width="240">
+                <template #default="{ row }">
+                  <code>
+                    {{ (row.columns || []).map((c: any) => c.prefixLength ? `${c.colName}(${c.prefixLength})` : c.colName).join(', ') }}
+                  </code>
+                </template>
+              </el-table-column>
+              <el-table-column label="备注" min-width="160">
+                <template #default="{ row }">{{ row.comment || '-' }}</template>
+              </el-table-column>
+            </el-table>
+          </div>
         </el-tab-pane>
 
         <el-tab-pane label="物理库映射与环境部署" name="deployments">

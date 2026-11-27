@@ -174,7 +174,7 @@ class PublishAndComplianceRegressionTest {
         when(modelingService.listModelTables(1L, 1L)).thenReturn(List.of(tblSummary));
         when(modelingService.getVersion(1L, 10L, 1)).thenReturn(ver1);
         when(modelingService.findTableIdentity(1L, 1L, 10L)).thenReturn(new ModelTableIdentity(10L, 1L, "MYSQL", "dw_test", "dwd_t1"));
-        when(modelingService.toCanonicalSchema(eq("dwd_t1"), anyString(), any())).thenReturn(
+        when(modelingService.toCanonicalSchema(eq("dwd_t1"), anyString(), any(), any())).thenReturn(
                 new CanonicalTableSchema("dwd_t1", "InnoDB", "utf8mb4", "utf8mb4_0900_ai_ci", "",
                         List.of(new CanonicalTableSchema.CanonicalColumn(
                                 "id", "bigint", false, false, CanonicalTableSchema.DefaultKind.NONE, null,

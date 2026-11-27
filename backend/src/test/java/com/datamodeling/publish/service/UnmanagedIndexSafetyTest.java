@@ -21,20 +21,18 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class UnmanagedIndexSafetyTest {
 
     @Test
-    void indexedLiveTableCannotBePlannedAsIndexFree() {
-        var live = new CanonicalTableSchema("orders", "InnoDB", "utf8mb4", "utf8mb4_0900_ai_ci", "",
-                List.of(), List.of(), List.of(new CanonicalIndex("uk_order", true, List.of(new IndexColumn("id", null)))), null, null);
-        assertThatThrownBy(() -> PublishAndAuditService.ensureNoUnmanagedIndexes(live))
-                .isInstanceOf(DomainException.class);
-    }
+    void managedBTreeSecondaryIndexesAreAllowedWhileFulltextAndFunctionalRemainBlocked() {
+        var btreeSchema = new CanonicalTableSchema("orders", "InnoDB", "utf8mb4", "utf8mb4_0900_ai_ci", "",
+                List.of(), List.of("id"),
+                List.of(new CanonicalIndex("uk_order", true, List.of(new IndexColumn("id", null)))), null, null);
+        var btreeLive = new IntrospectResult(IntrospectState.EXISTS, btreeSchema, "hash", null, List.of());
+        PublishAndAuditService.ensureNoUnmanagedIndexes(btreeLive);
 
-    @Test
-    void fulltextAndFunctionalIndexesAreBlockedFromPlanning() {
         var schema = new CanonicalTableSchema("articles", "InnoDB", "utf8mb4", "utf8mb4_0900_ai_ci", "",
                 List.of(), List.of("id"), List.of(), null, null);
-        var live = new IntrospectResult(IntrospectState.EXISTS, schema, "hash", null,
+        var unmanagedLive = new IntrospectResult(IntrospectState.EXISTS, schema, "hash", null,
                 List.of("ft_content (FULLTEXT)", "idx_lower_title (FUNCTIONAL)"));
-        assertThatThrownBy(() -> PublishAndAuditService.ensureNoUnmanagedIndexes(live))
+        assertThatThrownBy(() -> PublishAndAuditService.ensureNoUnmanagedIndexes(unmanagedLive))
                 .isInstanceOf(DomainException.class)
                 .hasMessageContaining("ft_content (FULLTEXT)");
     }

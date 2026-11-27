@@ -8,8 +8,12 @@ import com.datamodeling.common.RoleGuard;
 import com.datamodeling.engine.mysql.Mysql8Dialect;
 import com.datamodeling.engine.spi.CanonicalTableSchema;
 import com.datamodeling.engine.spi.CanonicalTableSchema.CanonicalColumn;
+import com.datamodeling.engine.spi.CanonicalTableSchema.CanonicalIndex;
+import com.datamodeling.engine.spi.CanonicalTableSchema.IndexColumn;
 import com.datamodeling.modeling.mapper.MdlColumnDraftMapper;
 import com.datamodeling.modeling.mapper.MdlColumnVersionMapper;
+import com.datamodeling.modeling.mapper.MdlIndexDraftMapper;
+import com.datamodeling.modeling.mapper.MdlIndexVersionMapper;
 import com.datamodeling.modeling.mapper.MdlLayerMapper;
 import com.datamodeling.modeling.mapper.MdlSubjectAreaMapper;
 import com.datamodeling.modeling.mapper.MdlTableDraftMapper;
@@ -19,6 +23,8 @@ import com.datamodeling.modeling.mapper.MdlTableTargetLockMapper;
 import com.datamodeling.modeling.mapper.MdlTableVersionMapper;
 import com.datamodeling.modeling.model.entity.MdlColumnDraftEntity;
 import com.datamodeling.modeling.model.entity.MdlColumnVersionEntity;
+import com.datamodeling.modeling.model.entity.MdlIndexDraftEntity;
+import com.datamodeling.modeling.model.entity.MdlIndexVersionEntity;
 import com.datamodeling.modeling.model.entity.MdlLayerEntity;
 import com.datamodeling.modeling.model.entity.MdlSubjectAreaEntity;
 import com.datamodeling.modeling.model.entity.MdlTableDraftEntity;
@@ -27,6 +33,10 @@ import com.datamodeling.modeling.model.entity.MdlTableTargetLockEntity;
 import com.datamodeling.modeling.model.entity.MdlTableVersionEntity;
 import com.datamodeling.standards.domain.StandardModels.DataElementVersionSnapshot;
 import com.datamodeling.standards.service.DataElementService;
+import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -37,17 +47,22 @@ import java.util.*;
 @Service
 public class ModelingService {
 
+    private static final Logger log = LoggerFactory.getLogger(ModelingService.class);
+
     private final MdlSubjectAreaMapper subjectAreaMapper;
     private final MdlLayerMapper layerMapper;
     private final MdlTableMapper tableMapper;
     private final MdlTableDraftMapper tableDraftMapper;
     private final MdlColumnDraftMapper columnDraftMapper;
+    private final MdlIndexDraftMapper indexDraftMapper;
     private final MdlTableVersionMapper tableVersionMapper;
     private final MdlColumnVersionMapper columnVersionMapper;
+    private final MdlIndexVersionMapper indexVersionMapper;
     private final MdlTableTargetLockMapper targetLockMapper;
     private final Mysql8Dialect mysql8Dialect;
     private final DataElementService dataElementService;
     private final AuditAndOutboxWriter auditWriter;
+    private final ObjectMapper objectMapper;
 
     public ModelingService(
             MdlSubjectAreaMapper subjectAreaMapper,
@@ -55,24 +70,30 @@ public class ModelingService {
             MdlTableMapper tableMapper,
             MdlTableDraftMapper tableDraftMapper,
             MdlColumnDraftMapper columnDraftMapper,
+            MdlIndexDraftMapper indexDraftMapper,
             MdlTableVersionMapper tableVersionMapper,
             MdlColumnVersionMapper columnVersionMapper,
+            MdlIndexVersionMapper indexVersionMapper,
             MdlTableTargetLockMapper targetLockMapper,
             Mysql8Dialect mysql8Dialect,
             DataElementService dataElementService,
-            AuditAndOutboxWriter auditWriter
+            AuditAndOutboxWriter auditWriter,
+            ObjectMapper objectMapper
     ) {
         this.subjectAreaMapper = subjectAreaMapper;
         this.layerMapper = layerMapper;
         this.tableMapper = tableMapper;
         this.tableDraftMapper = tableDraftMapper;
         this.columnDraftMapper = columnDraftMapper;
+        this.indexDraftMapper = indexDraftMapper;
         this.tableVersionMapper = tableVersionMapper;
         this.columnVersionMapper = columnVersionMapper;
+        this.indexVersionMapper = indexVersionMapper;
         this.targetLockMapper = targetLockMapper;
         this.mysql8Dialect = mysql8Dialect;
         this.dataElementService = dataElementService;
         this.auditWriter = auditWriter;
+        this.objectMapper = objectMapper;
     }
 
     public record LayerView(long id, String code, String name, String enforcementLevel, String namingTemplate, boolean requireWordRoot) {}
@@ -116,6 +137,19 @@ public class ModelingService {
             String overrideReason
     ) {}
 
+    public record ModelIndexColumnInput(
+            String colName,
+            Integer prefixLength
+    ) {}
+
+    public record ModelIndexInput(
+            int idxOrder,
+            String indexName,
+            boolean uniqueFlag,
+            List<ModelIndexColumnInput> columns,
+            String comment
+    ) {}
+
     public record ModelDraftView(
             long modelTableId,
             int baseVersionNo,
@@ -129,7 +163,8 @@ public class ModelingService {
             String bizDescription,
             String dbComment,
             int lockVersion,
-            List<ModelColumnInput> columns
+            List<ModelColumnInput> columns,
+            List<ModelIndexInput> indexes
     ) {}
 
     public record ModelVersionSnapshot(
@@ -149,8 +184,21 @@ public class ModelingService {
             String canonicalSchemaHash,
             String publishedBy,
             LocalDateTime publishedAt,
-            List<ModelColumnInput> columns
-    ) {}
+            List<ModelColumnInput> columns,
+            List<ModelIndexInput> indexes
+    ) {
+        public ModelVersionSnapshot(
+                long id, long modelTableId, int versionNo, String changeType,
+                Long subjectAreaId, long layerId, String engineType, String logicalDbName,
+                String tableName, String cnName, String tableType, String bizDescription,
+                String dbComment, String canonicalSchemaHash, String publishedBy,
+                LocalDateTime publishedAt, List<ModelColumnInput> columns
+        ) {
+            this(id, modelTableId, versionNo, changeType, subjectAreaId, layerId, engineType, logicalDbName,
+                    tableName, cnName, tableType, bizDescription, dbComment, canonicalSchemaHash,
+                    publishedBy, publishedAt, columns, List.of());
+        }
+    }
 
     public record DataElementColumnUsage(
             long modelTableId,
@@ -404,6 +452,12 @@ public class ModelingService {
     @Transactional
     public void applyLiveReconciliationToDraft(RequestContext ctx, long modelTableId, String liveDbComment,
                                                List<ReconciledColumnDraft> columns) {
+        applyLiveReconciliationToDraft(ctx, modelTableId, liveDbComment, columns, null);
+    }
+
+    @Transactional
+    public void applyLiveReconciliationToDraft(RequestContext ctx, long modelTableId, String liveDbComment,
+                                               List<ReconciledColumnDraft> columns, List<ModelIndexInput> indexes) {
         columnDraftMapper.delete(Wrappers.<MdlColumnDraftEntity>lambdaQuery()
                 .eq(MdlColumnDraftEntity::getTenantId, ctx.tenantId())
                 .eq(MdlColumnDraftEntity::getModelTableId, modelTableId));
@@ -433,6 +487,10 @@ public class ModelingService {
             e.setOverrideReason(col.overrideReason());
             e.setReviewState(col.reviewState());
             columnDraftMapper.insert(e);
+        }
+
+        if (indexes != null) {
+            replaceDraftIndexes(ctx.tenantId(), modelTableId, indexes);
         }
 
         tableDraftMapper.updateDraftOnReconcile(ctx.tenantId(), modelTableId, liveDbComment, ctx.actorId());
@@ -497,7 +555,7 @@ public class ModelingService {
             if (!Objects.equals(a.localClassificationId(), b.localClassificationId())) return false;
             if (!safe(a.overrideReason()).equals(safe(b.overrideReason()))) return false;
         }
-        return true;
+        return normalizeIndexesForComparison(draft.indexes()).equals(normalizeIndexesForComparison(prev.indexes()));
     }
 
     public Optional<Long> findTableId(long tenantId, long workspaceId, String engineType, String logicalDbName, String tableName) {
@@ -516,8 +574,18 @@ public class ModelingService {
     public ModelDraftView createModelTable(RequestContext ctx, long workspaceId, Long subjectAreaId, long layerId,
                                            String logicalDbName, String tableName, String cnName, String tableType,
                                            String bizDescription, String dbComment, List<ModelColumnInput> columns) {
+        return createModelTable(ctx, workspaceId, subjectAreaId, layerId, logicalDbName, tableName, cnName,
+                tableType, bizDescription, dbComment, columns, List.of());
+    }
+
+    @Transactional
+    public ModelDraftView createModelTable(RequestContext ctx, long workspaceId, Long subjectAreaId, long layerId,
+                                           String logicalDbName, String tableName, String cnName, String tableType,
+                                           String bizDescription, String dbComment, List<ModelColumnInput> columns,
+                                           List<ModelIndexInput> indexes) {
         LayerView layer = getLayer(ctx.tenantId(), layerId);
         validateColumnsAgainstStandards(ctx.tenantId(), layer, columns);
+        List<ModelIndexInput> safeIndexes = validateAndNormalizeIndexes(columns, indexes);
 
         String normType = (tableType == null || tableType.isBlank()) ? "NORMAL" : tableType;
         MdlTableEntity tbl = new MdlTableEntity();
@@ -555,6 +623,7 @@ public class ModelingService {
         tableDraftMapper.insert(draft);
 
         replaceDraftColumns(ctx.tenantId(), tableId, columns);
+        replaceDraftIndexes(ctx.tenantId(), tableId, safeIndexes);
         return getDraft(ctx.tenantId(), tableId);
     }
 
@@ -576,7 +645,8 @@ public class ModelingService {
                 r.getBizDescription(),
                 r.getDbComment(),
                 r.getLockVersion() == null ? 1 : r.getLockVersion(),
-                loadDraftColumns(tenantId, modelTableId)
+                loadDraftColumns(tenantId, modelTableId),
+                loadDraftIndexes(tenantId, modelTableId)
         );
     }
 
@@ -584,10 +654,21 @@ public class ModelingService {
     public ModelDraftView saveDraft(RequestContext ctx, long modelTableId, Long subjectAreaId, long layerId,
                                     String tableName, String cnName, String tableType, String bizDescription,
                                     String dbComment, int expectedLockVersion, List<ModelColumnInput> columns) {
+        ModelDraftView existing = getDraft(ctx.tenantId(), modelTableId);
+        return saveDraft(ctx, modelTableId, subjectAreaId, layerId, tableName, cnName, tableType, bizDescription,
+                dbComment, expectedLockVersion, columns, existing.indexes());
+    }
+
+    @Transactional
+    public ModelDraftView saveDraft(RequestContext ctx, long modelTableId, Long subjectAreaId, long layerId,
+                                    String tableName, String cnName, String tableType, String bizDescription,
+                                    String dbComment, int expectedLockVersion, List<ModelColumnInput> columns,
+                                    List<ModelIndexInput> indexes) {
         // Ensure target table belongs to the active workspace before updating draft
         getDraft(ctx.tenantId(), modelTableId);
         LayerView layer = getLayer(ctx.tenantId(), layerId);
         validateColumnsAgainstStandards(ctx.tenantId(), layer, columns);
+        List<ModelIndexInput> safeIndexes = validateAndNormalizeIndexes(columns, indexes);
 
         int updated = tableDraftMapper.updateDraftOptimistic(
                 ctx.tenantId(), modelTableId, subjectAreaId, layerId, tableName.trim(), cnName.trim(),
@@ -596,6 +677,7 @@ public class ModelingService {
             throw new DomainException(HttpStatus.CONFLICT, "Model draft modified concurrently or not found");
         }
         replaceDraftColumns(ctx.tenantId(), modelTableId, columns);
+        replaceDraftIndexes(ctx.tenantId(), modelTableId, safeIndexes);
         return getDraft(ctx.tenantId(), modelTableId);
     }
 
@@ -623,7 +705,7 @@ public class ModelingService {
         int prevVer = latestVer == null ? 0 : latestVer;
         int nextVer = prevVer + 1;
 
-        CanonicalTableSchema canonical = toCanonicalSchema(draft.tableName(), draft.dbComment(), draft.columns());
+        CanonicalTableSchema canonical = toCanonicalSchema(draft.tableName(), draft.dbComment(), draft.columns(), draft.indexes());
         String schemaHash = canonical.computeSchemaHash();
 
         String changeType = "DDL_CHANGE";
@@ -694,6 +776,19 @@ public class ModelingService {
             colVer.setOverrideReason(col.overrideReason());
             columnVersionMapper.insert(colVer);
         }
+        int idxOrd = 1;
+        for (ModelIndexInput idx : (draft.indexes() == null ? List.<ModelIndexInput>of() : draft.indexes())) {
+            MdlIndexVersionEntity idxVer = new MdlIndexVersionEntity();
+            idxVer.setTenantId(ctx.tenantId());
+            idxVer.setModelTableVersionId(versionId);
+            idxVer.setIdxOrder(idx.idxOrder() > 0 ? idx.idxOrder() : idxOrd);
+            idxOrd++;
+            idxVer.setIndexName(idx.indexName().trim().toLowerCase(Locale.ROOT));
+            idxVer.setUniqueFlag(idx.uniqueFlag());
+            idxVer.setColumnsJson(writeIndexColumnsJson(idx.columns()));
+            idxVer.setComment(idx.comment());
+            indexVersionMapper.insert(idxVer);
+        }
 
         tableMapper.update(null, Wrappers.<MdlTableEntity>lambdaUpdate()
                 .set(MdlTableEntity::getSubjectAreaId, draft.subjectAreaId())
@@ -719,13 +814,22 @@ public class ModelingService {
     }
 
     public List<ModelVersionSnapshot> listVersions(long tenantId, long modelTableId) {
-        return tableVersionMapper.listVersionsInWorkspace(tenantId, RoleGuard.DEFAULT_WORKSPACE_ID, modelTableId).stream()
+        List<MdlTableVersionEntity> versions = tableVersionMapper.listVersionsInWorkspace(
+                tenantId, RoleGuard.DEFAULT_WORKSPACE_ID, modelTableId);
+        if (versions.isEmpty()) {
+            return List.of();
+        }
+        List<Long> verIds = versions.stream().map(MdlTableVersionEntity::getId).toList();
+        Map<Long, List<ModelColumnInput>> colsByVer = loadVersionColumnsByVersionIds(tenantId, verIds);
+        Map<Long, List<ModelIndexInput>> idxsByVer = loadVersionIndexesByVersionIds(tenantId, verIds);
+        return versions.stream()
                 .map(v -> new ModelVersionSnapshot(
                         v.getId(), v.getModelTableId(), v.getVersionNo(), v.getChangeType(),
                         v.getSubjectAreaId(), v.getLayerId(), v.getEngineType(), v.getLogicalDbName(),
                         v.getTableName(), v.getCnName(), v.getTableType(), v.getBizDescription(),
                         v.getDbComment(), v.getCanonicalSchemaHash(), v.getPublishedBy(), v.getPublishedAt(),
-                        loadVersionColumns(tenantId, v.getId())))
+                        colsByVer.getOrDefault(v.getId(), List.of()),
+                        idxsByVer.getOrDefault(v.getId(), List.of())))
                 .toList();
     }
 
@@ -743,6 +847,7 @@ public class ModelingService {
         String tableName;
         String dbComment;
         List<ModelColumnInput> cols;
+        List<ModelIndexInput> indexes;
         String label;
         if (versionNo != null && versionNo > 0) {
             ModelVersionSnapshot ver = getVersion(tenantId, modelTableId, versionNo);
@@ -750,6 +855,7 @@ public class ModelingService {
             tableName = ver.tableName();
             dbComment = ver.dbComment();
             cols = ver.columns();
+            indexes = ver.indexes();
             label = "已定版 v" + versionNo;
         } else {
             ModelDraftView draft = getDraft(tenantId, modelTableId);
@@ -757,9 +863,10 @@ public class ModelingService {
             tableName = draft.tableName();
             dbComment = draft.dbComment();
             cols = draft.columns();
+            indexes = draft.indexes();
             label = "当前草稿";
         }
-        CanonicalTableSchema target = toCanonicalSchema(tableName, dbComment, cols);
+        CanonicalTableSchema target = toCanonicalSchema(tableName, dbComment, cols, indexes);
         var plan = mysql8Dialect.planDiff(logicalDb, null, target);
         String ddl = plan.statements().stream()
                 .map(s -> s.ddlSql())
@@ -769,6 +876,12 @@ public class ModelingService {
     }
 
     public CanonicalTableSchema toCanonicalSchema(String tableName, String dbComment, List<ModelColumnInput> cols) {
+        return toCanonicalSchema(tableName, dbComment, cols, List.of());
+    }
+
+    public CanonicalTableSchema toCanonicalSchema(
+            String tableName, String dbComment, List<ModelColumnInput> cols, List<ModelIndexInput> indexes
+    ) {
         List<CanonicalColumn> canonicalCols = new ArrayList<>();
         List<String> pkCols = new ArrayList<>();
         int pos = 1;
@@ -789,9 +902,20 @@ public class ModelingService {
                 pkCols.add(cc.normalizedName());
             }
         }
+        List<CanonicalIndex> canonicalIndexes = new ArrayList<>();
+        if (indexes != null) {
+            for (ModelIndexInput idx : indexes) {
+                List<IndexColumn> idxCols = (idx.columns() == null ? List.<ModelIndexColumnInput>of() : idx.columns())
+                        .stream()
+                        .map(ic -> new IndexColumn(ic.colName().trim().toLowerCase(Locale.ROOT), ic.prefixLength()))
+                        .toList();
+                canonicalIndexes.add(new CanonicalIndex(
+                        idx.indexName().trim().toLowerCase(Locale.ROOT), idx.uniqueFlag(), idxCols));
+            }
+        }
         return new CanonicalTableSchema(
                 tableName, "InnoDB", "utf8mb4", "utf8mb4_0900_ai_ci", safe(dbComment),
-                canonicalCols, pkCols, List.of(), null, null
+                canonicalCols, pkCols, canonicalIndexes, null, null
         );
     }
 
@@ -1068,14 +1192,170 @@ public class ModelingService {
                 .toList();
     }
 
-    private List<ModelColumnInput> loadVersionColumns(long tenantId, long versionId) {
-        return columnVersionMapper.selectList(Wrappers.<MdlColumnVersionEntity>lambdaQuery()
+    private Map<Long, List<ModelColumnInput>> loadVersionColumnsByVersionIds(long tenantId, Collection<Long> versionIds) {
+        if (versionIds == null || versionIds.isEmpty()) {
+            return Map.of();
+        }
+        Map<Long, List<ModelColumnInput>> byVer = new HashMap<>();
+        for (MdlColumnVersionEntity e : columnVersionMapper.selectList(Wrappers.<MdlColumnVersionEntity>lambdaQuery()
                 .eq(MdlColumnVersionEntity::getTenantId, tenantId)
-                .eq(MdlColumnVersionEntity::getModelTableVersionId, versionId)
-                .orderByAsc(MdlColumnVersionEntity::getColOrder))
+                .in(MdlColumnVersionEntity::getModelTableVersionId, versionIds)
+                .orderByAsc(MdlColumnVersionEntity::getModelTableVersionId)
+                .orderByAsc(MdlColumnVersionEntity::getColOrder))) {
+            byVer.computeIfAbsent(e.getModelTableVersionId(), k -> new ArrayList<>()).add(toColumnInput(e));
+        }
+        return byVer;
+    }
+
+    private List<ModelIndexInput> loadDraftIndexes(long tenantId, long modelTableId) {
+        return indexDraftMapper.selectList(Wrappers.<MdlIndexDraftEntity>lambdaQuery()
+                .eq(MdlIndexDraftEntity::getTenantId, tenantId)
+                .eq(MdlIndexDraftEntity::getModelTableId, modelTableId)
+                .orderByAsc(MdlIndexDraftEntity::getIdxOrder)
+                .orderByAsc(MdlIndexDraftEntity::getIndexName))
                 .stream()
-                .map(this::toColumnInput)
+                .map(e -> new ModelIndexInput(
+                        e.getIdxOrder() == null ? 1 : e.getIdxOrder(),
+                        e.getIndexName(),
+                        Boolean.TRUE.equals(e.getUniqueFlag()),
+                        readIndexColumnsJson(e.getColumnsJson()),
+                        safe(e.getComment())))
                 .toList();
+    }
+
+    private Map<Long, List<ModelIndexInput>> loadVersionIndexesByVersionIds(long tenantId, Collection<Long> versionIds) {
+        if (versionIds == null || versionIds.isEmpty()) {
+            return Map.of();
+        }
+        Map<Long, List<ModelIndexInput>> byVer = new HashMap<>();
+        for (MdlIndexVersionEntity e : indexVersionMapper.selectList(Wrappers.<MdlIndexVersionEntity>lambdaQuery()
+                .eq(MdlIndexVersionEntity::getTenantId, tenantId)
+                .in(MdlIndexVersionEntity::getModelTableVersionId, versionIds)
+                .orderByAsc(MdlIndexVersionEntity::getModelTableVersionId)
+                .orderByAsc(MdlIndexVersionEntity::getIdxOrder)
+                .orderByAsc(MdlIndexVersionEntity::getIndexName))) {
+            byVer.computeIfAbsent(e.getModelTableVersionId(), k -> new ArrayList<>())
+                    .add(new ModelIndexInput(
+                            e.getIdxOrder() == null ? 1 : e.getIdxOrder(),
+                            e.getIndexName(),
+                            Boolean.TRUE.equals(e.getUniqueFlag()),
+                            readIndexColumnsJson(e.getColumnsJson()),
+                            safe(e.getComment())));
+        }
+        return byVer;
+    }
+
+    private void replaceDraftIndexes(long tenantId, long modelTableId, List<ModelIndexInput> indexes) {
+        indexDraftMapper.delete(Wrappers.<MdlIndexDraftEntity>lambdaQuery()
+                .eq(MdlIndexDraftEntity::getTenantId, tenantId)
+                .eq(MdlIndexDraftEntity::getModelTableId, modelTableId));
+        if (indexes == null || indexes.isEmpty()) {
+            return;
+        }
+        int order = 1;
+        for (ModelIndexInput idx : indexes) {
+            MdlIndexDraftEntity e = new MdlIndexDraftEntity();
+            e.setTenantId(tenantId);
+            e.setModelTableId(modelTableId);
+            e.setIdxOrder(idx.idxOrder() > 0 ? idx.idxOrder() : order);
+            order++;
+            e.setIndexName(idx.indexName().trim().toLowerCase(Locale.ROOT));
+            e.setUniqueFlag(idx.uniqueFlag());
+            e.setColumnsJson(writeIndexColumnsJson(idx.columns()));
+            e.setComment(idx.comment());
+            indexDraftMapper.insert(e);
+        }
+    }
+
+    private List<ModelIndexInput> validateAndNormalizeIndexes(List<ModelColumnInput> columns, List<ModelIndexInput> indexes) {
+        if (indexes == null || indexes.isEmpty()) {
+            return List.of();
+        }
+        Set<String> validCols = new HashSet<>();
+        for (ModelColumnInput c : columns) {
+            if (c.colName() != null && !c.colName().isBlank()) {
+                validCols.add(c.colName().trim().toLowerCase(Locale.ROOT));
+            }
+        }
+        Set<String> seenNames = new HashSet<>();
+        List<ModelIndexInput> normalized = new ArrayList<>(indexes.size());
+        int order = 1;
+        for (ModelIndexInput idx : indexes) {
+            if (idx == null || idx.indexName() == null || idx.indexName().isBlank()) {
+                throw new DomainException(HttpStatus.BAD_REQUEST, "二级索引名称不能为空");
+            }
+            String normName = idx.indexName().trim().toLowerCase(Locale.ROOT);
+            if ("primary".equals(normName)) {
+                throw new DomainException(HttpStatus.BAD_REQUEST, "二级索引名称不能使用保留字 primary");
+            }
+            if (!normName.matches("^[a-z_][a-z0-9_]{0,63}$")) {
+                throw new DomainException(HttpStatus.BAD_REQUEST, "无效的索引名称 [" + idx.indexName() + "]，须以字母或下划线开头且不超过 64 字符");
+            }
+            if (!seenNames.add(normName)) {
+                throw new DomainException(HttpStatus.BAD_REQUEST, "索引名称重复：" + normName);
+            }
+            if (idx.columns() == null || idx.columns().isEmpty()) {
+                throw new DomainException(HttpStatus.BAD_REQUEST, "索引 [" + normName + "] 必须至少包含一个索引列");
+            }
+            Set<String> seenIdxCols = new HashSet<>();
+            List<ModelIndexColumnInput> normCols = new ArrayList<>(idx.columns().size());
+            for (ModelIndexColumnInput ic : idx.columns()) {
+                if (ic == null || ic.colName() == null || ic.colName().isBlank()) {
+                    throw new DomainException(HttpStatus.BAD_REQUEST, "索引 [" + normName + "] 存在空列名");
+                }
+                String normCol = ic.colName().trim().toLowerCase(Locale.ROOT);
+                if (!validCols.contains(normCol)) {
+                    throw new DomainException(HttpStatus.BAD_REQUEST, "索引 [" + normName + "] 引用了不存在的字段：" + normCol);
+                }
+                if (!seenIdxCols.add(normCol)) {
+                    throw new DomainException(HttpStatus.BAD_REQUEST, "索引 [" + normName + "] 中存在重复字段：" + normCol);
+                }
+                if (ic.prefixLength() != null && ic.prefixLength() <= 0) {
+                    throw new DomainException(HttpStatus.BAD_REQUEST, "索引 [" + normName + "] 字段 " + normCol + " 的前缀长度必须为正整数");
+                }
+                normCols.add(new ModelIndexColumnInput(normCol, ic.prefixLength()));
+            }
+            normalized.add(new ModelIndexInput(order++, normName, idx.uniqueFlag(), normCols, safe(idx.comment())));
+        }
+        return normalized;
+    }
+
+    private List<String> normalizeIndexesForComparison(List<ModelIndexInput> indexes) {
+        if (indexes == null || indexes.isEmpty()) {
+            return List.of();
+        }
+        return indexes.stream()
+                .map(idx -> {
+                    String name = safe(idx.indexName()).trim().toLowerCase(Locale.ROOT);
+                    String cols = (idx.columns() == null ? List.<ModelIndexColumnInput>of() : idx.columns())
+                            .stream()
+                            .map(c -> safe(c.colName()).trim().toLowerCase(Locale.ROOT)
+                                    + (c.prefixLength() == null ? "" : "(" + c.prefixLength() + ")"))
+                            .reduce((a, b) -> a + "," + b).orElse("");
+                    return name + "|" + idx.uniqueFlag() + "|" + cols + "|" + safe(idx.comment());
+                })
+                .sorted()
+                .toList();
+    }
+
+    private String writeIndexColumnsJson(List<ModelIndexColumnInput> cols) {
+        try {
+            return objectMapper.writeValueAsString(cols == null ? List.of() : cols);
+        } catch (Exception e) {
+            throw new IllegalStateException("Failed to serialize index columns", e);
+        }
+    }
+
+    private List<ModelIndexColumnInput> readIndexColumnsJson(String json) {
+        if (json == null || json.isBlank()) {
+            return List.of();
+        }
+        try {
+            return objectMapper.readValue(json, new TypeReference<>() {});
+        } catch (Exception e) {
+            log.warn("Failed to deserialize index columns JSON: {}", json, e);
+            return List.of();
+        }
     }
 
     private ModelColumnInput toColumnInput(MdlColumnDraftEntity e) {

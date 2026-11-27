@@ -14,6 +14,7 @@ import {
   type EnvironmentView,
   type LayerView,
   type ModelColumnInput,
+  type ModelIndexInput,
   type ModelTableSummary,
   type SubjectAreaView,
   type TableRelationView,
@@ -74,6 +75,7 @@ const form = reactive({
   dbComment: '',
   lockVersion: 1,
   columns: [] as ModelColumnInput[],
+  indexes: [] as ModelIndexInput[],
 })
 
 const datasources = ref<DatasourceView[]>([])
@@ -281,6 +283,26 @@ function removeColumn(index: number) {
   form.columns.splice(index, 1)
 }
 
+function addIndex() {
+  const nextOrder = form.indexes.length + 1
+  form.indexes.push({
+    idxOrder: nextOrder,
+    indexName: `idx_${form.tableName ? form.tableName.slice(0, 20) : 'tbl'}_${nextOrder}`,
+    uniqueFlag: false,
+    columns: [],
+    comment: '',
+  })
+}
+
+function removeIndex(index: number) {
+  form.indexes.splice(index, 1)
+}
+
+function setIndexColumns(idx: ModelIndexInput, colNames: string[]) {
+  const prevMap = new Map(idx.columns.map((c) => [c.colName, c.prefixLength]))
+  idx.columns = colNames.map((name) => ({ colName: name, prefixLength: prevMap.get(name) ?? null }))
+}
+
 async function ensureDeVersionsCached(cols: ModelColumnInput[]) {
   const uniqueIds = Array.from(
     new Set(cols.map((c) => c.dataElementId).filter((id): id is number => id !== null))
@@ -437,6 +459,7 @@ function openCreate() {
         dbComment: '主键ID',
       },
     ],
+    indexes: [],
   })
   mode.value = 'form'
 }
@@ -456,6 +479,10 @@ async function openEdit(row: ModelTableSummary) {
       dbComment: draft.dbComment ?? '',
       lockVersion: draft.lockVersion,
       columns: draft.columns.map((c) => ({ ...c })),
+      indexes: (draft.indexes ?? []).map((idx) => ({
+        ...idx,
+        columns: (idx.columns ?? []).map((ic) => ({ ...ic })),
+      })),
     })
     mode.value = 'form'
     ensureDeVersionsCached(form.columns)
@@ -565,6 +592,7 @@ async function saveDraft(andPublish = false) {
   saving.value = true
   try {
     form.columns.forEach((c, idx) => (c.colOrder = idx + 1))
+    form.indexes.forEach((idx, i) => (idx.idxOrder = i + 1))
     const payload = {
       subjectAreaId: form.subjectAreaId,
       layerId: form.layerId,
@@ -576,6 +604,7 @@ async function saveDraft(andPublish = false) {
       dbComment: form.dbComment,
       lockVersion: form.lockVersion,
       columns: form.columns,
+      indexes: form.indexes,
     }
     const saved = editingId.value
       ? await modelingApi.saveDraft(editingId.value, payload)
@@ -1076,6 +1105,77 @@ onMounted(load)
           <el-button v-else link type="danger" :icon="Delete" aria-label="删除字段" @click="removeColumn($index)">
             删除
           </el-button>
+        </template>
+      </el-table-column>
+    </el-table>
+
+    <div class="col-toolbar" style="margin-top: 18px">
+      <div class="col-summary">
+        <span class="col-heading">二级索引（B-Tree）</span>
+        <span class="col-meta">
+          共 {{ form.indexes.length }} 个受管索引 · 支持普通/唯一组合索引与前缀长度，随版本快照和物化 DDL 同步管理
+        </span>
+      </div>
+      <el-button size="small" :icon="Plus" @click="addIndex">添加二级索引</el-button>
+    </div>
+
+    <el-table v-if="form.indexes.length" :data="form.indexes" border size="small">
+      <el-table-column label="索引名" width="210">
+        <template #default="{ row }">
+          <el-input v-model="row.indexName" size="small" placeholder="如：idx_user_created" />
+        </template>
+      </el-table-column>
+      <el-table-column label="唯一" width="76" align="center">
+        <template #default="{ row }">
+          <el-switch v-model="row.uniqueFlag" size="small" />
+        </template>
+      </el-table-column>
+      <el-table-column label="索引字段（按选择顺序）" min-width="260">
+        <template #default="{ row }">
+          <el-select
+            :model-value="row.columns.map((c: any) => c.colName)"
+            multiple
+            filterable
+            size="small"
+            placeholder="按顺序选择索引列"
+            style="width: 100%"
+            @update:model-value="(val: string[]) => setIndexColumns(row, val)"
+          >
+            <el-option
+              v-for="c in form.columns.filter((col) => col.colName.trim())"
+              :key="c.colName"
+              :label="`${c.colName}${c.cnName ? ` (${c.cnName})` : ''}`"
+              :value="c.colName.trim().toLowerCase()"
+            />
+          </el-select>
+          <div v-if="row.columns.length" style="display: flex; gap: 6px; flex-wrap: wrap; margin-top: 6px">
+            <span
+              v-for="ic in row.columns"
+              :key="ic.colName"
+              style="display: inline-flex; align-items: center; gap: 4px; font-size: 12px"
+            >
+              <code>{{ ic.colName }}</code>
+              <el-input-number
+                v-model="ic.prefixLength"
+                :min="1"
+                :max="768"
+                :controls="false"
+                size="small"
+                placeholder="前缀"
+                style="width: 60px"
+              />
+            </span>
+          </div>
+        </template>
+      </el-table-column>
+      <el-table-column label="备注" width="180">
+        <template #default="{ row }">
+          <el-input v-model="row.comment" size="small" placeholder="可选说明" />
+        </template>
+      </el-table-column>
+      <el-table-column label="操作" width="76" align="center">
+        <template #default="{ $index }">
+          <el-button link type="danger" :icon="Delete" @click="removeIndex($index)">删除</el-button>
         </template>
       </el-table-column>
     </el-table>

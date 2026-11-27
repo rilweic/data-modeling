@@ -6,7 +6,5 @@ import org.apache.ibatis.annotations.Param;
 
 public interface PubPublishStatementMapper extends BaseMapper<PubPublishStatementEntity> {
 
-    int countLegacyIndexDrops(@Param("tenantId") long tenantId, @Param("planId") long planId);
-
     int markStatementRunning(@Param("stmtId") long stmtId);
 }

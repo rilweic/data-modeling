@@ -99,6 +99,19 @@ export interface ModelColumnInput {
   overrideReason: string
 }
 
+export interface ModelIndexColumnInput {
+  colName: string
+  prefixLength: number | null
+}
+
+export interface ModelIndexInput {
+  idxOrder: number
+  indexName: string
+  uniqueFlag: boolean
+  columns: ModelIndexColumnInput[]
+  comment: string
+}
+
 export interface ModelDraftView {
   modelTableId: number
   baseVersionNo: number
@@ -113,6 +126,7 @@ export interface ModelDraftView {
   dbComment: string | null
   lockVersion: number
   columns: ModelColumnInput[]
+  indexes: ModelIndexInput[]
 }
 
 export interface ModelVersionSnapshot {
@@ -128,6 +142,7 @@ export interface ModelVersionSnapshot {
   publishedBy: string
   publishedAt: string
   columns: ModelColumnInput[]
+  indexes: ModelIndexInput[]
 }
 
 export interface PublishStatementView {

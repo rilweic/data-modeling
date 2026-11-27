@@ -8,6 +8,7 @@ import com.datamodeling.engine.mysql.Mysql8JdbcIntrospector;
 import com.datamodeling.engine.mysql.Mysql8JdbcIntrospector.IntrospectResult;
 import com.datamodeling.engine.spi.CanonicalTableSchema;
 import com.datamodeling.engine.spi.CanonicalTableSchema.CanonicalColumn;
+import com.datamodeling.engine.spi.CanonicalTableSchema.CanonicalIndex;
 import com.datamodeling.engine.spi.EngineDialect.IntrospectState;
 import com.datamodeling.iam.service.EnvironmentService;
 import com.datamodeling.iam.service.EnvironmentService.DatasourceWithSecret;
@@ -15,6 +16,8 @@ import com.datamodeling.iam.service.EnvironmentService.DbMappingView;
 import com.datamodeling.modeling.service.ModelingService;
 import com.datamodeling.modeling.service.ModelingService.ModelColumnInput;
 import com.datamodeling.modeling.service.ModelingService.ModelDraftView;
+import com.datamodeling.modeling.service.ModelingService.ModelIndexColumnInput;
+import com.datamodeling.modeling.service.ModelingService.ModelIndexInput;
 import com.datamodeling.modeling.service.ModelingService.ReconciledColumnDraft;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
@@ -128,7 +131,16 @@ public class ReconciliationService {
             }
         }
 
-        modelingService.applyLiveReconciliationToDraft(ctx, modelTableId, liveSchema.dbComment(), reconciledCols);
+        List<ModelIndexInput> reconciledIndexes = new ArrayList<>();
+        int idxOrder = 1;
+        for (CanonicalIndex idx : (liveSchema.secondaryIndexes() == null ? List.<CanonicalIndex>of() : liveSchema.secondaryIndexes())) {
+            List<ModelIndexColumnInput> idxCols = idx.columns().stream()
+                    .map(ic -> new ModelIndexColumnInput(ic.normalizedColumnName(), ic.prefixLength()))
+                    .toList();
+            reconciledIndexes.add(new ModelIndexInput(idxOrder++, idx.normalizedName(), idx.unique(), idxCols, ""));
+        }
+
+        modelingService.applyLiveReconciliationToDraft(ctx, modelTableId, liveSchema.dbComment(), reconciledCols, reconciledIndexes);
 
         ReconcileSummary summary = new ReconcileSummary(modelTableId, preserved, addedNeedsReview, dropped, reviewNotes);
         auditWriter.recordAudit(ctx.tenantId(), workspaceId, ctx.actorId(), "RECONCILE_FROM_LIVE",
