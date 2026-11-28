@@ -1,5 +1,6 @@
 package com.datamodeling.standards.api;
 
+import lombok.RequiredArgsConstructor;
 import com.datamodeling.common.GlobalExceptionHandler.DomainException;
 import com.datamodeling.common.RequestContext;
 import com.datamodeling.common.RoleGuard;
@@ -30,6 +31,7 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 
+@RequiredArgsConstructor
 @RestController
 @RequestMapping("/api/v1/standards")
 public class StandardsController {
@@ -42,20 +44,6 @@ public class StandardsController {
     private final DataElementService dataElementService;
     private final StandardUpgradeService standardUpgradeService;
     private final StandardExcelImportService excelImportService;
-
-    public StandardsController(
-            WordRootAndClassificationService rootAndClassService,
-            CodeSetService codeSetService,
-            DataElementService dataElementService,
-            StandardUpgradeService standardUpgradeService,
-            StandardExcelImportService excelImportService
-    ) {
-        this.rootAndClassService = rootAndClassService;
-        this.codeSetService = codeSetService;
-        this.dataElementService = dataElementService;
-        this.standardUpgradeService = standardUpgradeService;
-        this.excelImportService = excelImportService;
-    }
 
     // ==================== Word Roots ====================
 

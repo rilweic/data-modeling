@@ -1,5 +1,6 @@
 package com.datamodeling.publish.service;
 
+import lombok.RequiredArgsConstructor;
 import com.datamodeling.common.AuditAndOutboxWriter;
 import com.datamodeling.common.GlobalExceptionHandler.DomainException;
 import com.datamodeling.common.RequestContext;
@@ -30,6 +31,7 @@ import java.util.stream.Collectors;
  * Phase 3 bidirectional drift reconciliation protecting design intent.
  * Never overwrites immutable published snapshots; always writes into mdl_table_draft via ModelingService with NEEDS_REVIEW flags.
  */
+@RequiredArgsConstructor
 @Service
 public class ReconciliationService {
 
@@ -37,18 +39,6 @@ public class ReconciliationService {
     private final EnvironmentService envService;
     private final Mysql8JdbcIntrospector introspector;
     private final AuditAndOutboxWriter auditWriter;
-
-    public ReconciliationService(
-            ModelingService modelingService,
-            EnvironmentService envService,
-            Mysql8JdbcIntrospector introspector,
-            AuditAndOutboxWriter auditWriter
-    ) {
-        this.modelingService = modelingService;
-        this.envService = envService;
-        this.introspector = introspector;
-        this.auditWriter = auditWriter;
-    }
 
     public record ReconcileSummary(
             long modelTableId,

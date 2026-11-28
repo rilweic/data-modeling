@@ -1,5 +1,6 @@
 package com.datamodeling.publish.service;
 
+import lombok.extern.slf4j.Slf4j;
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import com.datamodeling.common.AuditAndOutboxWriter;
 import com.datamodeling.common.GlobalExceptionHandler.DomainException;
@@ -32,8 +33,6 @@ import com.datamodeling.publish.service.PublishAndAuditService.BatchPlanItemInpu
 import com.datamodeling.publish.service.PublishAndAuditService.CommitBatchResult;
 import com.datamodeling.publish.service.PublishAndAuditService.PublishBatchView;
 import com.datamodeling.publish.service.PublishAndAuditService.PublishPlanView;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
@@ -51,11 +50,9 @@ import java.util.*;
  * - Fail-closed QUARANTINED target lock (lock is ONLY released on confirmed safe outcomes)
  * - Atomic DeploymentPointerService updates
  */
+@Slf4j
 @Service
 public class AutoExecuteService {
-
-    private static final Logger log = LoggerFactory.getLogger(AutoExecuteService.class);
-
     private static final Set<String> CANCELLABLE_STATUSES = Set.of(
             PublishStatus.DRAFT.name(),
             PublishStatus.PENDING_APPROVAL.name(),

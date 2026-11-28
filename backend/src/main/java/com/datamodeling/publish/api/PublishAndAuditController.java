@@ -1,5 +1,6 @@
 package com.datamodeling.publish.api;
 
+import lombok.RequiredArgsConstructor;
 import com.datamodeling.common.RequestContext;
 import com.datamodeling.common.RoleGuard;
 import com.datamodeling.publish.domain.PublishStateMachine.VerificationOutcome;
@@ -27,6 +28,7 @@ import org.springframework.web.bind.annotation.*;
 
 import java.util.List;
 
+@RequiredArgsConstructor
 @RestController
 @RequestMapping("/api/v1")
 public class PublishAndAuditController {
@@ -35,18 +37,6 @@ public class PublishAndAuditController {
     private final AutoExecuteService autoExecuteService;
     private final ComplianceAuditService complianceAuditService;
     private final ReconciliationService reconciliationService;
-
-    public PublishAndAuditController(
-            PublishAndAuditService service,
-            AutoExecuteService autoExecuteService,
-            ComplianceAuditService complianceAuditService,
-            ReconciliationService reconciliationService
-    ) {
-        this.service = service;
-        this.autoExecuteService = autoExecuteService;
-        this.complianceAuditService = complianceAuditService;
-        this.reconciliationService = reconciliationService;
-    }
 
     public record CreatePlanReq(@NotNull Long modelTableId, @NotNull Integer modelVersionNo, @NotNull Long environmentId) {}
     public record CreateRollbackPlanReq(@NotNull Long modelTableId, @NotNull Integer targetModelVersionNo,

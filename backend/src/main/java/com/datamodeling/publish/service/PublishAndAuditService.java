@@ -1,5 +1,6 @@
 package com.datamodeling.publish.service;
 
+import lombok.extern.slf4j.Slf4j;
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import com.datamodeling.common.AuditAndOutboxWriter;
 import com.datamodeling.common.GlobalExceptionHandler.DomainException;
@@ -35,8 +36,6 @@ import com.datamodeling.publish.model.entity.PubPublishPlanEntity;
 import com.datamodeling.publish.model.entity.PubPublishStatementEntity;
 import com.datamodeling.publish.model.entity.PubTargetLockEntity;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
@@ -51,11 +50,9 @@ import java.time.format.DateTimeFormatter;
 import java.util.*;
 import java.util.stream.Collectors;
 
+@Slf4j
 @Service
 public class PublishAndAuditService {
-
-    private static final Logger log = LoggerFactory.getLogger(PublishAndAuditService.class);
-
     private final PubBatchMapper batchMapper;
     private final PubPublishPlanMapper publishPlanMapper;
     private final PubPublishStatementMapper publishStatementMapper;

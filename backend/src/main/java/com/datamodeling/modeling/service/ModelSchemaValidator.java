@@ -1,5 +1,6 @@
 package com.datamodeling.modeling.service;
 
+import lombok.RequiredArgsConstructor;
 import com.datamodeling.common.GlobalExceptionHandler.DomainException;
 import com.datamodeling.engine.mysql.Mysql8Dialect;
 import com.datamodeling.engine.spi.CanonicalTableSchema;
@@ -21,16 +22,12 @@ import java.util.*;
  * Cohesive validator and canonicalizer for model table columns, B-Tree secondary indexes,
  * and STRICT-layer data-element compliance checks.
  */
+@RequiredArgsConstructor
 @Component
 public class ModelSchemaValidator {
 
     private final Mysql8Dialect mysql8Dialect;
     private final DataElementService dataElementService;
-
-    public ModelSchemaValidator(Mysql8Dialect mysql8Dialect, DataElementService dataElementService) {
-        this.mysql8Dialect = mysql8Dialect;
-        this.dataElementService = dataElementService;
-    }
 
     public CanonicalTableSchema toCanonicalSchema(
             String tableName, String dbComment, List<ModelColumnInput> cols, List<ModelIndexInput> indexes

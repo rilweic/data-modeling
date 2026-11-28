@@ -1,5 +1,6 @@
 package com.datamodeling.iam.service;
 
+import lombok.extern.slf4j.Slf4j;
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import com.datamodeling.common.GlobalExceptionHandler.DomainException;
 import com.datamodeling.iam.mapper.IamSessionMapper;
@@ -8,8 +9,6 @@ import com.datamodeling.iam.mapper.IamUserMapper;
 import com.datamodeling.iam.model.entity.IamSessionEntity;
 import com.datamodeling.iam.model.entity.IamUserEntity;
 import jakarta.annotation.PostConstruct;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.core.env.Environment;
@@ -25,10 +24,9 @@ import java.time.LocalDateTime;
 import java.util.Base64;
 import java.util.Optional;
 
+@Slf4j
 @Service
 public class AuthService {
-
-    private static final Logger log = LoggerFactory.getLogger(AuthService.class);
     private static final int PBKDF2_ITERATIONS = 65536;
     private static final int KEY_LENGTH_BITS = 256;
 

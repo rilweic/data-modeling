@@ -1,5 +1,6 @@
 package com.datamodeling.standards.service;
 
+import lombok.RequiredArgsConstructor;
 import com.datamodeling.common.GlobalExceptionHandler.DomainException;
 import com.datamodeling.iam.service.ApprovalTargetBinder;
 import com.datamodeling.standards.mapper.StdCodeSetDraftMapper;
@@ -23,6 +24,7 @@ import java.util.HexFormat;
  * 2. Validates existence and blocks DEPRECATED standards.
  * 3. Freezes the exact draft lockVersion + SHA-256 content fingerprint into resourceId ("<id>@d<ver>:<hash16>").
  */
+@RequiredArgsConstructor
 @Component
 public class StandardApprovalBinder implements ApprovalTargetBinder {
 
@@ -30,18 +32,6 @@ public class StandardApprovalBinder implements ApprovalTargetBinder {
     private final StdDataElementDraftMapper dataElementDraftMapper;
     private final StdCodeSetMapper codeSetMapper;
     private final StdCodeSetDraftMapper codeSetDraftMapper;
-
-    public StandardApprovalBinder(
-            StdDataElementMapper dataElementMapper,
-            StdDataElementDraftMapper dataElementDraftMapper,
-            StdCodeSetMapper codeSetMapper,
-            StdCodeSetDraftMapper codeSetDraftMapper
-    ) {
-        this.dataElementMapper = dataElementMapper;
-        this.dataElementDraftMapper = dataElementDraftMapper;
-        this.codeSetMapper = codeSetMapper;
-        this.codeSetDraftMapper = codeSetDraftMapper;
-    }
 
     @Override
     public boolean supports(String resourceType) {

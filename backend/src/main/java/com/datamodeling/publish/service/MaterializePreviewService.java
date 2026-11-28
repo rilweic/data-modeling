@@ -1,5 +1,6 @@
 package com.datamodeling.publish.service;
 
+import lombok.RequiredArgsConstructor;
 import com.datamodeling.common.RequestContext;
 import com.datamodeling.engine.mysql.Mysql8Dialect;
 import com.datamodeling.engine.mysql.Mysql8JdbcIntrospector;
@@ -28,6 +29,7 @@ import java.util.stream.Collectors;
  * Pure read-only dry-run materialization preview service.
  * Introspects live MySQL schema and calculates DDL diff/risk without persisting any publish plans or snapshots.
  */
+@RequiredArgsConstructor
 @Service
 public class MaterializePreviewService {
 
@@ -36,20 +38,6 @@ public class MaterializePreviewService {
     private final Mysql8Dialect mysql8Dialect;
     private final Mysql8JdbcIntrospector introspector;
     private final PublishQueryService publishQueryService;
-
-    public MaterializePreviewService(
-            ModelingService modelingService,
-            EnvironmentService envService,
-            Mysql8Dialect mysql8Dialect,
-            Mysql8JdbcIntrospector introspector,
-            PublishQueryService publishQueryService
-    ) {
-        this.modelingService = modelingService;
-        this.envService = envService;
-        this.mysql8Dialect = mysql8Dialect;
-        this.introspector = introspector;
-        this.publishQueryService = publishQueryService;
-    }
 
     public MaterializePreviewResult previewMaterialize(
             RequestContext ctx, long workspaceId, long environmentId, List<BatchPlanItemInput> items

@@ -1,5 +1,6 @@
 package com.datamodeling.iam.api;
 
+import lombok.RequiredArgsConstructor;
 import com.datamodeling.common.RequestContext;
 import com.datamodeling.common.RoleGuard;
 import com.datamodeling.iam.service.AuthService;
@@ -17,6 +18,7 @@ import org.springframework.web.bind.annotation.*;
 
 import java.util.List;
 
+@RequiredArgsConstructor
 @RestController
 @RequestMapping("/api/v1")
 public class GovernanceAndUserController {
@@ -25,18 +27,6 @@ public class GovernanceAndUserController {
     private final EnvironmentService environmentService;
     private final WorkspaceService workspaceService;
     private final AuthService authService;
-
-    public GovernanceAndUserController(
-            GovernanceAndUserService service,
-            EnvironmentService environmentService,
-            WorkspaceService workspaceService,
-            AuthService authService
-    ) {
-        this.service = service;
-        this.environmentService = environmentService;
-        this.workspaceService = workspaceService;
-        this.authService = authService;
-    }
 
     public record CreateApprovalReq(Long workspaceId, @NotBlank String resourceType, @NotBlank String resourceId, @NotBlank String title) {}
     public record DecideReq(boolean approve, String comment) {}

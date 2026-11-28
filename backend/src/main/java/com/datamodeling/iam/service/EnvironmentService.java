@@ -1,5 +1,6 @@
 package com.datamodeling.iam.service;
 
+import lombok.RequiredArgsConstructor;
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import com.datamodeling.common.AuditAndOutboxWriter;
 import com.datamodeling.common.GlobalExceptionHandler.DomainException;
@@ -28,6 +29,7 @@ import org.springframework.transaction.annotation.Transactional;
 import java.util.List;
 import java.util.Locale;
 
+@RequiredArgsConstructor
 @Service
 public class EnvironmentService {
 
@@ -40,28 +42,6 @@ public class EnvironmentService {
     private final Mysql8JdbcIntrospector introspector;
     private final AuditAndOutboxWriter auditWriter;
     private final ObjectMapper objectMapper;
-
-    public EnvironmentService(
-            IamWorkspaceMapper workspaceMapper,
-            EnvPhysicalInstanceMapper physicalInstanceMapper,
-            EnvDatasourceMapper datasourceMapper,
-            EnvEnvironmentMapper environmentMapper,
-            EnvDbMappingMapper dbMappingMapper,
-            SecretCipher secretCipher,
-            Mysql8JdbcIntrospector introspector,
-            AuditAndOutboxWriter auditWriter,
-            ObjectMapper objectMapper
-    ) {
-        this.workspaceMapper = workspaceMapper;
-        this.physicalInstanceMapper = physicalInstanceMapper;
-        this.datasourceMapper = datasourceMapper;
-        this.environmentMapper = environmentMapper;
-        this.dbMappingMapper = dbMappingMapper;
-        this.secretCipher = secretCipher;
-        this.introspector = introspector;
-        this.auditWriter = auditWriter;
-        this.objectMapper = objectMapper;
-    }
 
     public record DatasourceView(
             long id,

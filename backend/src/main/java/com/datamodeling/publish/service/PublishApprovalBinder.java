@@ -1,5 +1,6 @@
 package com.datamodeling.publish.service;
 
+import lombok.RequiredArgsConstructor;
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import com.datamodeling.common.GlobalExceptionHandler.DomainException;
 import com.datamodeling.iam.service.ApprovalTargetBinder;
@@ -13,14 +14,11 @@ import org.springframework.stereotype.Component;
  * Publish-module implementation of {@link ApprovalTargetBinder} that owns
  * binding and releasing approval gates on {@code pub_publish_plan}.
  */
+@RequiredArgsConstructor
 @Component
 public class PublishApprovalBinder implements ApprovalTargetBinder {
 
     private final PubPublishPlanMapper publishPlanMapper;
-
-    public PublishApprovalBinder(PubPublishPlanMapper publishPlanMapper) {
-        this.publishPlanMapper = publishPlanMapper;
-    }
 
     @Override
     public boolean supports(String resourceType) {

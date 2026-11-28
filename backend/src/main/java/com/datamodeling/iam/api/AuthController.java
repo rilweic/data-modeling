@@ -1,5 +1,6 @@
 package com.datamodeling.iam.api;
 
+import lombok.RequiredArgsConstructor;
 import com.datamodeling.common.GlobalExceptionHandler.DomainException;
 import com.datamodeling.common.RequestContext;
 import com.datamodeling.iam.service.AuthService;
@@ -11,15 +12,12 @@ import jakarta.validation.constraints.NotBlank;
 import org.springframework.http.HttpStatus;
 import org.springframework.web.bind.annotation.*;
 
+@RequiredArgsConstructor
 @RestController
 @RequestMapping("/api/v1/auth")
 public class AuthController {
 
     private final AuthService authService;
-
-    public AuthController(AuthService authService) {
-        this.authService = authService;
-    }
 
     public record LoginReq(@NotBlank String username, @NotBlank String password) {}
 

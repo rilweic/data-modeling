@@ -1,5 +1,6 @@
 package com.datamodeling.standards.service;
 
+import lombok.RequiredArgsConstructor;
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import com.datamodeling.common.AuditAndOutboxWriter;
 import com.datamodeling.common.GlobalExceptionHandler.DomainException;
@@ -31,6 +32,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 
+@RequiredArgsConstructor
 @Service
 public class DataElementService {
 
@@ -43,28 +45,6 @@ public class DataElementService {
     private final EnvironmentService environmentService;
     private final GovernanceAndUserService governanceService;
     private final AuditAndOutboxWriter auditWriter;
-
-    public DataElementService(
-            StdDataElementMapper dataElementMapper,
-            StdDataElementDraftMapper dataElementDraftMapper,
-            StdDataElementVersionMapper dataElementVersionMapper,
-            CodeSetService codeSetService,
-            WordRootAndClassificationService wordRootService,
-            SubjectAreaQueryService subjectAreaQueryService,
-            EnvironmentService environmentService,
-            GovernanceAndUserService governanceService,
-            AuditAndOutboxWriter auditWriter
-    ) {
-        this.dataElementMapper = dataElementMapper;
-        this.dataElementDraftMapper = dataElementDraftMapper;
-        this.dataElementVersionMapper = dataElementVersionMapper;
-        this.codeSetService = codeSetService;
-        this.wordRootService = wordRootService;
-        this.subjectAreaQueryService = subjectAreaQueryService;
-        this.environmentService = environmentService;
-        this.governanceService = governanceService;
-        this.auditWriter = auditWriter;
-    }
 
     public record DataElementDraftCommand(
             Long subjectAreaId,

@@ -1,5 +1,6 @@
 package com.datamodeling.publish.service;
 
+import lombok.RequiredArgsConstructor;
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.datamodeling.common.GlobalExceptionHandler.DomainException;
@@ -33,6 +34,7 @@ import java.util.stream.Collectors;
  * Read/query service for publish batches, publish plans, statements, and per-environment deployment pointers.
  * Enforces bounded pagination on list queries to prevent unbounded full-table scans in production.
  */
+@RequiredArgsConstructor
 @Service
 public class PublishQueryService {
 
@@ -42,22 +44,6 @@ public class PublishQueryService {
     private final PubEnvDeploymentMapper envDeploymentMapper;
     private final ModelingService modelingService;
     private final EnvironmentService envService;
-
-    public PublishQueryService(
-            PubBatchMapper batchMapper,
-            PubPublishPlanMapper publishPlanMapper,
-            PubPublishStatementMapper publishStatementMapper,
-            PubEnvDeploymentMapper envDeploymentMapper,
-            ModelingService modelingService,
-            EnvironmentService envService
-    ) {
-        this.batchMapper = batchMapper;
-        this.publishPlanMapper = publishPlanMapper;
-        this.publishStatementMapper = publishStatementMapper;
-        this.envDeploymentMapper = envDeploymentMapper;
-        this.modelingService = modelingService;
-        this.envService = envService;
-    }
 
     public List<PublishBatchView> listBatches(long tenantId, long workspaceId) {
         return listBatches(tenantId, workspaceId, 1, QueryBounds.DEFAULT_PAGE_SIZE);

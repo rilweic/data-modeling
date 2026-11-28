@@ -1,7 +1,6 @@
 package com.datamodeling.common;
 
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.core.env.Environment;
@@ -20,10 +19,9 @@ import java.util.Base64;
  * AES-256-GCM envelope cipher for datasource credentials at rest.
  * Rejects built-in fallback key in production/strict mode and supports previous-key decryption for rotation.
  */
+@Slf4j
 @Component
 public class SecretCipher {
-
-    private static final Logger log = LoggerFactory.getLogger(SecretCipher.class);
     static final String DEV_FALLBACK_KEY = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=";
     private static final int IV_BYTES = 12;
     private static final int TAG_BITS = 128;

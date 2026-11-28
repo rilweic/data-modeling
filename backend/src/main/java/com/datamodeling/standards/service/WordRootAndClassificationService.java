@@ -1,5 +1,6 @@
 package com.datamodeling.standards.service;
 
+import lombok.RequiredArgsConstructor;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import com.datamodeling.common.AuditAndOutboxWriter;
@@ -26,6 +27,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 
+@RequiredArgsConstructor
 @Service
 public class WordRootAndClassificationService {
 
@@ -33,16 +35,6 @@ public class WordRootAndClassificationService {
     private final StdClassificationMapper classificationMapper;
     private final AuditAndOutboxWriter auditWriter;
     private final WordRootTranslator translator = new WordRootTranslator();
-
-    public WordRootAndClassificationService(
-            StdWordRootMapper wordRootMapper,
-            StdClassificationMapper classificationMapper,
-            AuditAndOutboxWriter auditWriter
-    ) {
-        this.wordRootMapper = wordRootMapper;
-        this.classificationMapper = classificationMapper;
-        this.auditWriter = auditWriter;
-    }
 
     public List<WordRoot> listWordRoots(long tenantId, String keyword) {
         LambdaQueryWrapper<StdWordRootEntity> qw = Wrappers.<StdWordRootEntity>lambdaQuery()

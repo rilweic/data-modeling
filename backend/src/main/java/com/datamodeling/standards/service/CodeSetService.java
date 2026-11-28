@@ -1,5 +1,6 @@
 package com.datamodeling.standards.service;
 
+import lombok.RequiredArgsConstructor;
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import com.datamodeling.common.AuditAndOutboxWriter;
 import com.datamodeling.common.GlobalExceptionHandler.DomainException;
@@ -32,6 +33,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 
+@RequiredArgsConstructor
 @Service
 public class CodeSetService {
 
@@ -43,26 +45,6 @@ public class CodeSetService {
     private final GovernanceAndUserService governanceService;
     private final ObjectMapper objectMapper;
     private final AuditAndOutboxWriter auditWriter;
-
-    public CodeSetService(
-            StdCodeSetMapper codeSetMapper,
-            StdCodeSetDraftMapper codeSetDraftMapper,
-            StdCodeSetVersionMapper codeSetVersionMapper,
-            StdCodeSetItemMapper codeSetItemMapper,
-            EnvironmentService environmentService,
-            GovernanceAndUserService governanceService,
-            ObjectMapper objectMapper,
-            AuditAndOutboxWriter auditWriter
-    ) {
-        this.codeSetMapper = codeSetMapper;
-        this.codeSetDraftMapper = codeSetDraftMapper;
-        this.codeSetVersionMapper = codeSetVersionMapper;
-        this.codeSetItemMapper = codeSetItemMapper;
-        this.environmentService = environmentService;
-        this.governanceService = governanceService;
-        this.objectMapper = objectMapper;
-        this.auditWriter = auditWriter;
-    }
 
     public List<CodeSetSummary> listCodeSets(long tenantId) {
         return codeSetMapper.listCodeSetSummaries(tenantId).stream()

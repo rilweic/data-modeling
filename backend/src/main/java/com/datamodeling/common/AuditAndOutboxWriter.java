@@ -1,5 +1,6 @@
 package com.datamodeling.common;
 
+import lombok.RequiredArgsConstructor;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
@@ -15,22 +16,13 @@ import java.util.List;
 /**
  * Append-only audit log and transactional outbox writer/reader (ADR-0004).
  */
+@RequiredArgsConstructor
 @Component
 public class AuditAndOutboxWriter {
 
     private final SysAuditLogMapper auditLogMapper;
     private final SysOutboxEventMapper outboxEventMapper;
     private final ObjectMapper objectMapper;
-
-    public AuditAndOutboxWriter(
-            SysAuditLogMapper auditLogMapper,
-            SysOutboxEventMapper outboxEventMapper,
-            ObjectMapper objectMapper
-    ) {
-        this.auditLogMapper = auditLogMapper;
-        this.outboxEventMapper = outboxEventMapper;
-        this.objectMapper = objectMapper;
-    }
 
     public void recordAudit(long tenantId, Long workspaceId, String actorId, String action,
                             String resourceType, String resourceId, Object beforeObj, Object afterObj, String reason) {

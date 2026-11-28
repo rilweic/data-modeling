@@ -1,5 +1,6 @@
 package com.datamodeling.iam.api;
 
+import lombok.RequiredArgsConstructor;
 import com.datamodeling.common.GlobalExceptionHandler.DomainException;
 import com.datamodeling.common.RequestContext;
 import com.datamodeling.common.RoleGuard;
@@ -18,16 +19,12 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.Optional;
 
+@RequiredArgsConstructor
 @Component
 public class AuthFilter extends OncePerRequestFilter {
 
     private final AuthService authService;
     private final WorkspaceService workspaceService;
-
-    public AuthFilter(AuthService authService, WorkspaceService workspaceService) {
-        this.authService = authService;
-        this.workspaceService = workspaceService;
-    }
 
     @Override
     protected boolean shouldNotFilter(HttpServletRequest request) {

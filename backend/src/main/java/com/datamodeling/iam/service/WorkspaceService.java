@@ -1,5 +1,6 @@
 package com.datamodeling.iam.service;
 
+import lombok.RequiredArgsConstructor;
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import com.datamodeling.common.AuditAndOutboxWriter;
 import com.datamodeling.common.GlobalExceptionHandler.DomainException;
@@ -27,6 +28,7 @@ import java.util.stream.Collectors;
  * Level 1 (TENANT): TENANT_ADMIN (all workspaces) and STANDARD_ADMIN (tenant standards + read access).
  * Level 2 (WORKSPACE): WORKSPACE_ADMIN / DW_DEVELOPER / VIEWER per workspace in iam_member_role.
  */
+@RequiredArgsConstructor
 @Service
 public class WorkspaceService {
 
@@ -43,22 +45,6 @@ public class WorkspaceService {
     private final EnvironmentService environmentService;
     private final AuditAndOutboxWriter auditWriter;
     private final ApplicationEventPublisher eventPublisher;
-
-    public WorkspaceService(
-            IamWorkspaceMapper workspaceMapper,
-            IamMemberRoleMapper memberRoleMapper,
-            IamUserMapper userMapper,
-            EnvironmentService environmentService,
-            AuditAndOutboxWriter auditWriter,
-            ApplicationEventPublisher eventPublisher
-    ) {
-        this.workspaceMapper = workspaceMapper;
-        this.memberRoleMapper = memberRoleMapper;
-        this.userMapper = userMapper;
-        this.environmentService = environmentService;
-        this.auditWriter = auditWriter;
-        this.eventPublisher = eventPublisher;
-    }
 
     public record WorkspaceView(
             long id,

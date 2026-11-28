@@ -1,5 +1,6 @@
 package com.datamodeling.publish.service;
 
+import lombok.RequiredArgsConstructor;
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import com.datamodeling.common.RoleGuard;
 import com.datamodeling.iam.service.EnvironmentService;
@@ -17,22 +18,13 @@ import org.springframework.transaction.annotation.Transactional;
  * Coordinates mapping version verification via EnvironmentService row lock (FOR UPDATE) without
  * cross-module SQL joins, preventing concurrent manual/auto publishes from overwriting newer revisions.
  */
+@RequiredArgsConstructor
 @Service
 public class DeploymentPointerService {
 
     private final PubEnvDeploymentMapper deploymentMapper;
     private final ModelingService modelingService;
     private final EnvironmentService environmentService;
-
-    public DeploymentPointerService(
-            PubEnvDeploymentMapper deploymentMapper,
-            ModelingService modelingService,
-            EnvironmentService environmentService
-    ) {
-        this.deploymentMapper = deploymentMapper;
-        this.modelingService = modelingService;
-        this.environmentService = environmentService;
-    }
 
     public PubEnvDeploymentEntity loadRaw(long tenantId, long modelTableId, long environmentId) {
         return deploymentMapper.selectOne(Wrappers.<PubEnvDeploymentEntity>lambdaQuery()

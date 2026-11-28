@@ -1,5 +1,6 @@
 package com.datamodeling.modeling.service;
 
+import lombok.RequiredArgsConstructor;
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import com.datamodeling.modeling.mapper.MdlSubjectAreaMapper;
 import com.datamodeling.modeling.model.entity.MdlSubjectAreaEntity;
@@ -11,14 +12,11 @@ import java.util.List;
  * Read-only query service for subject areas shared across modules (e.g. standards -> modeling)
  * without introducing circular dependencies with ModelingService.
  */
+@RequiredArgsConstructor
 @Service
 public class SubjectAreaQueryService {
 
     private final MdlSubjectAreaMapper subjectAreaMapper;
-
-    public SubjectAreaQueryService(MdlSubjectAreaMapper subjectAreaMapper) {
-        this.subjectAreaMapper = subjectAreaMapper;
-    }
 
     public record SubjectAreaRef(long id, Long parentId, String code, String name) {}
 

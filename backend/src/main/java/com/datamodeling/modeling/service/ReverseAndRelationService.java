@@ -1,5 +1,6 @@
 package com.datamodeling.modeling.service;
 
+import lombok.RequiredArgsConstructor;
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import com.datamodeling.common.AuditAndOutboxWriter;
 import com.datamodeling.common.GlobalExceptionHandler.DomainException;
@@ -34,6 +35,7 @@ import org.springframework.transaction.annotation.Transactional;
 
 import java.util.*;
 
+@RequiredArgsConstructor
 @Service
 public class ReverseAndRelationService {
 
@@ -46,28 +48,6 @@ public class ReverseAndRelationService {
     private final ModelingService modelingService;
     private final DataElementService dataElementService;
     private final AuditAndOutboxWriter auditWriter;
-
-    public ReverseAndRelationService(
-            MdlTableMapper tableMapper,
-            MdlTableTargetLockMapper targetLockMapper,
-            MdlTableRelationMapper relationMapper,
-            EnvironmentService envService,
-            Mysql8JdbcIntrospector introspector,
-            Mysql8Dialect mysql8Dialect,
-            ModelingService modelingService,
-            DataElementService dataElementService,
-            AuditAndOutboxWriter auditWriter
-    ) {
-        this.tableMapper = tableMapper;
-        this.targetLockMapper = targetLockMapper;
-        this.relationMapper = relationMapper;
-        this.envService = envService;
-        this.introspector = introspector;
-        this.mysql8Dialect = mysql8Dialect;
-        this.modelingService = modelingService;
-        this.dataElementService = dataElementService;
-        this.auditWriter = auditWriter;
-    }
 
     public record CandidateTableView(
             String tableName,

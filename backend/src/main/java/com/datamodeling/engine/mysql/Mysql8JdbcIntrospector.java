@@ -1,5 +1,6 @@
 package com.datamodeling.engine.mysql;
 
+import lombok.RequiredArgsConstructor;
 import com.datamodeling.engine.spi.CanonicalTableSchema;
 import com.datamodeling.engine.spi.CanonicalTableSchema.CanonicalColumn;
 import com.datamodeling.engine.spi.CanonicalTableSchema.CanonicalIndex;
@@ -15,14 +16,11 @@ import java.util.*;
  * Live JDBC introspector for MySQL 8.0 following docs/specs/mysql-8-dialect-matrix.md.
  * Strictly distinguishes EXISTS, TARGET_NOT_EXISTS, and INTROSPECTION_UNKNOWN.
  */
+@RequiredArgsConstructor
 @Component
 public class Mysql8JdbcIntrospector {
 
     private final Mysql8Dialect dialect;
-
-    public Mysql8JdbcIntrospector(Mysql8Dialect dialect) {
-        this.dialect = dialect;
-    }
 
     public record ProbeResult(
             boolean success,

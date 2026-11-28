@@ -1,5 +1,7 @@
 package com.datamodeling.publish.service;
 
+import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.datamodeling.common.GlobalExceptionHandler.DomainException;
@@ -25,8 +27,6 @@ import com.datamodeling.publish.service.PublishAndAuditService.BatchAuditResult;
 import com.datamodeling.publish.service.PublishAndAuditService.ComplianceReportView;
 import com.datamodeling.standards.service.DataElementService;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 
@@ -39,11 +39,10 @@ import java.util.stream.Collectors;
  * Dedicated compliance & drift audit service separated from materialization/publish planning.
  * Uses pure single-table AudComplianceReportMapper and resolves cross-module display names via owning Services.
  */
+@Slf4j
+@RequiredArgsConstructor
 @Service
 public class ComplianceAuditService {
-
-    private static final Logger log = LoggerFactory.getLogger(ComplianceAuditService.class);
-
     private final AudComplianceReportMapper complianceReportMapper;
     private final ModelingService modelingService;
     private final EnvironmentService envService;
@@ -52,25 +51,6 @@ public class ComplianceAuditService {
     private final DeploymentPointerService deploymentPointerService;
     private final ObjectMapper objectMapper;
     private final PubPublishPlanMapper planMapper;
-
-    public ComplianceAuditService(
-            AudComplianceReportMapper complianceReportMapper,
-            ModelingService modelingService,
-            EnvironmentService envService,
-            DataElementService dataElementService,
-            Mysql8JdbcIntrospector introspector,
-            DeploymentPointerService deploymentPointerService,
-            ObjectMapper objectMapper, PubPublishPlanMapper planMapper
-    ) {
-        this.complianceReportMapper = complianceReportMapper;
-        this.modelingService = modelingService;
-        this.envService = envService;
-        this.dataElementService = dataElementService;
-        this.introspector = introspector;
-        this.deploymentPointerService = deploymentPointerService;
-        this.objectMapper = objectMapper;
-        this.planMapper = planMapper;
-    }
 
     public ComplianceReportView runComplianceAudit(RequestContext ctx, long workspaceId, long modelTableId, long environmentId) {
         List<ModelVersionSnapshot> versions = modelingService.listVersions(ctx.tenantId(), workspaceId, modelTableId);

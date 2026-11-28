@@ -1,5 +1,6 @@
 package com.datamodeling.modeling.api;
 
+import lombok.RequiredArgsConstructor;
 import com.datamodeling.common.GlobalExceptionHandler.DomainException;
 import com.datamodeling.common.RequestContext;
 import com.datamodeling.common.RoleGuard;
@@ -25,6 +26,7 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 
+@RequiredArgsConstructor
 @RestController
 @RequestMapping("/api/v1/modeling")
 public class ModelingController {
@@ -35,16 +37,6 @@ public class ModelingController {
     private final ModelingService modelingService;
     private final ReverseAndRelationService reverseAndRelationService;
     private final ModelExcelImportService modelExcelImportService;
-
-    public ModelingController(
-            ModelingService modelingService,
-            ReverseAndRelationService reverseAndRelationService,
-            ModelExcelImportService modelExcelImportService
-    ) {
-        this.modelingService = modelingService;
-        this.reverseAndRelationService = reverseAndRelationService;
-        this.modelExcelImportService = modelExcelImportService;
-    }
 
     public record ReverseIngestReq(
             @NotNull Long datasourceId,

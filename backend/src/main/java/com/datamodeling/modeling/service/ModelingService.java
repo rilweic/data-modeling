@@ -1,5 +1,7 @@
 package com.datamodeling.modeling.service;
 
+import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import com.datamodeling.common.AuditAndOutboxWriter;
 import com.datamodeling.common.GlobalExceptionHandler.DomainException;
@@ -36,8 +38,6 @@ import com.datamodeling.standards.domain.StandardModels.DataElementVersionSnapsh
 import com.datamodeling.standards.service.DataElementService;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 import org.springframework.context.event.EventListener;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
@@ -46,11 +46,10 @@ import org.springframework.transaction.annotation.Transactional;
 import java.time.LocalDateTime;
 import java.util.*;
 
+@Slf4j
+@RequiredArgsConstructor
 @Service
 public class ModelingService {
-
-    private static final Logger log = LoggerFactory.getLogger(ModelingService.class);
-
     private final MdlSubjectAreaMapper subjectAreaMapper;
     private final MdlLayerMapper layerMapper;
     private final MdlTableMapper tableMapper;
@@ -66,40 +65,6 @@ public class ModelingService {
     private final ModelSchemaValidator schemaValidator;
     private final AuditAndOutboxWriter auditWriter;
     private final ObjectMapper objectMapper;
-
-    public ModelingService(
-            MdlSubjectAreaMapper subjectAreaMapper,
-            MdlLayerMapper layerMapper,
-            MdlTableMapper tableMapper,
-            MdlTableDraftMapper tableDraftMapper,
-            MdlColumnDraftMapper columnDraftMapper,
-            MdlIndexDraftMapper indexDraftMapper,
-            MdlTableVersionMapper tableVersionMapper,
-            MdlColumnVersionMapper columnVersionMapper,
-            MdlIndexVersionMapper indexVersionMapper,
-            MdlTableTargetLockMapper targetLockMapper,
-            Mysql8Dialect mysql8Dialect,
-            DataElementService dataElementService,
-            ModelSchemaValidator schemaValidator,
-            AuditAndOutboxWriter auditWriter,
-            ObjectMapper objectMapper
-    ) {
-        this.subjectAreaMapper = subjectAreaMapper;
-        this.layerMapper = layerMapper;
-        this.tableMapper = tableMapper;
-        this.tableDraftMapper = tableDraftMapper;
-        this.columnDraftMapper = columnDraftMapper;
-        this.indexDraftMapper = indexDraftMapper;
-        this.tableVersionMapper = tableVersionMapper;
-        this.columnVersionMapper = columnVersionMapper;
-        this.indexVersionMapper = indexVersionMapper;
-        this.targetLockMapper = targetLockMapper;
-        this.mysql8Dialect = mysql8Dialect;
-        this.dataElementService = dataElementService;
-        this.schemaValidator = schemaValidator;
-        this.auditWriter = auditWriter;
-        this.objectMapper = objectMapper;
-    }
 
     public record LayerView(long id, String code, String name, String enforcementLevel, String namingTemplate, boolean requireWordRoot) {}
     public record SubjectAreaView(long id, Long parentId, String code, String name, String ownerId) {}

@@ -1,5 +1,6 @@
 package com.datamodeling.iam.api;
 
+import lombok.RequiredArgsConstructor;
 import com.datamodeling.common.RequestContext;
 import com.datamodeling.common.RoleGuard;
 import com.datamodeling.engine.mysql.Mysql8JdbcIntrospector.ProbeResult;
@@ -15,15 +16,12 @@ import org.springframework.web.bind.annotation.*;
 
 import java.util.List;
 
+@RequiredArgsConstructor
 @RestController
 @RequestMapping("/api/v1/env")
 public class EnvironmentController {
 
     private final EnvironmentService envService;
-
-    public EnvironmentController(EnvironmentService envService) {
-        this.envService = envService;
-    }
 
     public record TestConnReq(@NotBlank String host, @NotNull Integer port, @NotBlank String username, String password) {}
     public record CreateDatasourceReq(@NotBlank String name, @NotBlank String host, @NotNull Integer port, @NotBlank String username, String password) {}

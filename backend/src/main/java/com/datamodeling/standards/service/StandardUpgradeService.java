@@ -1,5 +1,6 @@
 package com.datamodeling.standards.service;
 
+import lombok.extern.slf4j.Slf4j;
 import com.datamodeling.common.AuditAndOutboxWriter;
 import com.datamodeling.common.GlobalExceptionHandler.DomainException;
 import com.datamodeling.common.RequestContext;
@@ -9,8 +10,6 @@ import com.datamodeling.modeling.service.ModelingService.DataElementColumnUsage;
 import com.datamodeling.standards.domain.StandardModels.CodeSetItemInput;
 import com.datamodeling.standards.domain.StandardModels.CodeSetVersionSnapshot;
 import com.datamodeling.standards.domain.StandardModels.DataElementVersionSnapshot;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
@@ -23,11 +22,9 @@ import java.util.stream.Collectors;
  * Phase 3 Data Element impact analysis, risk-tiered batch upgrade wizard,
  * and high-water effective security classification computation.
  */
+@Slf4j
 @Service
 public class StandardUpgradeService {
-
-    private static final Logger log = LoggerFactory.getLogger(StandardUpgradeService.class);
-
     public enum UpgradeTier {
         METADATA_LOSSLESS,
         COMPATIBLE_WIDEN,
