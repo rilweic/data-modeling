@@ -65,9 +65,9 @@ class StandardsReviewRegressionTest {
                 }
                 """;
         SaveCodeSetDraftReq legacyReq = objectMapper.readValue(legacyJson, SaveCodeSetDraftReq.class);
-        assertThat(legacyReq.isCategoryIdPresent()).isFalse();
+        assertThat(legacyReq.isCategoryIdSpecified()).isFalse();
         CodeSetDraftView afterLegacy = codeSetService.saveDraft(ctx, created.codeSetId(),
-                legacyReq.getCategoryId(), legacyReq.isCategoryIdPresent(),
+                legacyReq.getCategoryId(), legacyReq.isCategoryIdSpecified(),
                 legacyReq.getName(), legacyReq.getItems(), legacyReq.getChangeSummary(), legacyReq.getLockVersion());
         assertThat(afterLegacy.categoryId()).isEqualTo(cat.id());
 
@@ -82,10 +82,10 @@ class StandardsReviewRegressionTest {
                 }
                 """;
         SaveCodeSetDraftReq clearReq = objectMapper.readValue(clearJson, SaveCodeSetDraftReq.class);
-        assertThat(clearReq.isCategoryIdPresent()).isTrue();
+        assertThat(clearReq.isCategoryIdSpecified()).isTrue();
         assertThat(clearReq.getCategoryId()).isNull();
         CodeSetDraftView afterClear = codeSetService.saveDraft(ctx, created.codeSetId(),
-                clearReq.getCategoryId(), clearReq.isCategoryIdPresent(),
+                clearReq.getCategoryId(), clearReq.isCategoryIdSpecified(),
                 clearReq.getName(), clearReq.getItems(), clearReq.getChangeSummary(), clearReq.getLockVersion());
         assertThat(afterClear.categoryId()).isNull();
     }

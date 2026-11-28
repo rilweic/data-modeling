@@ -96,6 +96,9 @@ public final class StandardModels {
             Integer draftCodeSetVersion,
             boolean referencedInPublished,
             Integer publishedCodeSetVersion,
+            // 兼容字段：等同 draftCodeSetVersion，保持旧客户端序列化字段不变（§3）
+            @Deprecated
+            Integer boundCodeSetVersion,
             String status
     ) {}
 

@@ -208,8 +208,9 @@ public class StandardsController {
     @Setter
     public static class SaveCodeSetDraftReq {
         private Long categoryId;
+        /** 兼容存量请求：仅当 JSON 中显式出现 categoryId（含 null）时才更新分类，缺省则保留原值。 */
         @JsonIgnore
-        private boolean categoryIdPresent;
+        private boolean categoryIdSpecified;
         @NotBlank
         private String name;
         private List<CodeSetItemInput> items;
@@ -220,7 +221,7 @@ public class StandardsController {
         @JsonSetter("categoryId")
         public void setCategoryId(Long categoryId) {
             this.categoryId = categoryId;
-            this.categoryIdPresent = true;
+            this.categoryIdSpecified = true;
         }
     }
 
@@ -247,7 +248,7 @@ public class StandardsController {
     public CodeSetDraftView saveCodeSetDraft(HttpServletRequest req, @PathVariable long id, @Valid @RequestBody SaveCodeSetDraftReq body) {
         RequestContext ctx = RequestContext.from(req);
         RoleGuard.requireAny(ctx, RoleGuard.TENANT_ADMIN, RoleGuard.STANDARD_ADMIN);
-        return codeSetService.saveDraft(ctx, id, body.getCategoryId(), body.isCategoryIdPresent(),
+        return codeSetService.saveDraft(ctx, id, body.getCategoryId(), body.isCategoryIdSpecified(),
                 body.getName(), body.getItems(), body.getChangeSummary(), body.getLockVersion());
     }
 

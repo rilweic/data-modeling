@@ -21,7 +21,7 @@
         FOR UPDATE
     </select>
 
-    <select id="countByCategoryIdForShare" resultType="long">
+    <select id="countByCategoryId" resultType="long">
         SELECT COUNT(*)
         FROM std_code_set
         WHERE tenant_id = #{tenantId} AND category_id = #{categoryId}

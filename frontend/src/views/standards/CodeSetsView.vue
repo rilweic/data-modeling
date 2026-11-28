@@ -4,20 +4,19 @@ import {
   Check,
   Delete,
   Edit,
-  Folder,
   FolderAdd,
-  FolderOpened,
   Plus,
   Promotion,
   Search,
   Upload,
 } from '@element-plus/icons-vue'
-import type { ElTree } from 'element-plus'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { computed, onMounted, reactive, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
+import DomainTreeSidebar from '../../components/DomainTreeSidebar.vue'
 import ExcelImportDrawer from '../../components/ExcelImportDrawer.vue'
 import PageHeader from '../../components/PageHeader.vue'
+import { buildTree, pruneTree, type TreeNode } from '../../utils/categoryTree'
 import {
   standardsApi,
   type BatchStandardPublishResult,
@@ -30,13 +29,11 @@ import { usePermissions } from '../../utils/rbac'
 const route = useRoute()
 const router = useRouter()
 const perms = usePermissions()
-const treeRef = ref<InstanceType<typeof ElTree>>()
 const loading = ref(false)
 const batchPublishing = ref(false)
 const rows = ref<CodeSetSummary[]>([])
 const categories = ref<CodeSetCategory[]>([])
 const selectedCategory = ref<'ALL' | 'UNASSIGNED' | number>('ALL')
-const categoryKeyword = ref('')
 const keyword = ref('')
 const selectedRows = ref<CodeSetSummary[]>([])
 const mode = ref<'list' | 'form'>('list')
@@ -62,44 +59,11 @@ const batchResultDialog = reactive({
   result: null as BatchStandardPublishResult | null,
 })
 
-interface CatTreeNode extends CodeSetCategory {
-  label: string
-  children: CatTreeNode[]
-}
+const categoryOptions = computed<TreeNode<CodeSetCategory>[]>(() => buildTree(categories.value))
 
-watch(selectedCategory, (val) => {
-  treeRef.value?.setCurrentKey(typeof val === 'number' ? val : undefined)
-})
-
-const fullCategoryTree = computed<CatTreeNode[]>(() => {
-  const map = new Map<number, CatTreeNode>()
-  categories.value.forEach((c) => map.set(c.id, { ...c, label: c.name, children: [] }))
-  const roots: CatTreeNode[] = []
-  map.forEach((node) => {
-    if (node.parentId && map.has(node.parentId)) {
-      map.get(node.parentId)!.children.push(node)
-    } else {
-      roots.push(node)
-    }
-  })
-  return roots
-})
-
-const categoryTree = computed<CatTreeNode[]>(() => {
-  const kw = categoryKeyword.value.trim().toLowerCase()
-  if (!kw) return fullCategoryTree.value
-  const filterNodes = (nodes: CatTreeNode[]): CatTreeNode[] => {
-    const out: CatTreeNode[] = []
-    for (const n of nodes) {
-      const matchedChildren = filterNodes(n.children)
-      const selfMatch = n.name.toLowerCase().includes(kw) || n.code.toLowerCase().includes(kw)
-      if (selfMatch || matchedChildren.length > 0) {
-        out.push({ ...n, children: matchedChildren })
-      }
-    }
-    return out
-  }
-  return filterNodes(fullCategoryTree.value)
+const parentCategoryOptions = computed<TreeNode<CodeSetCategory>[]>(() => {
+  if (editingCatId.value === null) return categoryOptions.value
+  return pruneTree(categoryOptions.value, collectDescendants(editingCatId.value))
 })
 
 const categoryPathMap = computed(() => {
@@ -327,7 +291,7 @@ function openCreateCategory() {
   catDialogVisible.value = true
 }
 
-function openEditCategory(node: CatTreeNode) {
+function openEditCategory(node: CodeSetCategory) {
   editingCatId.value = node.id
   Object.assign(catForm, {
     parentId: node.parentId,
@@ -370,7 +334,7 @@ async function submitCategory() {
   }
 }
 
-async function handleDeleteCategory(node: CatTreeNode) {
+async function handleDeleteCategory(node: CodeSetCategory) {
   try {
     await ElMessageBox.confirm(`确认删除码表目录「${node.name}」？`, '删除目录', { type: 'warning' })
   } catch {
@@ -391,100 +355,51 @@ onMounted(load)
 
 <template>
   <div v-if="mode === 'list'" class="cs-workspace" v-loading="loading">
-    <aside class="domain-panel">
-      <div class="domain-panel-sticky">
-        <div class="domain-panel-head">
-          <span class="domain-panel-title">码表目录</span>
+    <DomainTreeSidebar
+      v-model="selectedCategory"
+      :items="categories"
+      title="码表目录"
+      all-label="全部码表"
+      :all-count="rows.length"
+      unassigned-label="未分类码表"
+      :unassigned-count="unassignedCount"
+      :count-for="countInCategory"
+      search-placeholder="搜索码表目录..."
+      :footer-text="`共 ${categories.length} 个码表目录`"
+    >
+      <template #head-actions>
+        <el-button
+          v-if="perms.canManageStandards.value"
+          link
+          type="primary"
+          size="small"
+          :icon="FolderAdd"
+          @click="openCreateCategory"
+        >
+          新建
+        </el-button>
+      </template>
+      <template #node-actions="{ data }">
+        <template v-if="perms.canManageStandards.value">
           <el-button
-            v-if="perms.canManageStandards.value"
             link
             type="primary"
             size="small"
-            :icon="FolderAdd"
-            @click="openCreateCategory"
-          >
-            新建
-          </el-button>
-        </div>
-
-        <el-input
-          v-model="categoryKeyword"
-          size="small"
-          placeholder="搜索码表目录..."
-          :prefix-icon="Search"
-          clearable
-          class="domain-search"
-        />
-
-        <div class="domain-quick-list">
-          <div
-            class="domain-quick-item"
-            :class="{ active: selectedCategory === 'ALL' }"
-            @click="selectedCategory = 'ALL'"
-          >
-            <span class="node-label">全部码表</span>
-            <span class="node-count">{{ rows.length }}</span>
-          </div>
-          <div
-            class="domain-quick-item"
-            :class="{ active: selectedCategory === 'UNASSIGNED' }"
-            @click="selectedCategory = 'UNASSIGNED'"
-          >
-            <span class="node-label">未分类码表</span>
-            <span class="node-count">{{ unassignedCount }}</span>
-          </div>
-        </div>
-
-        <div class="domain-tree-wrap">
-          <el-tree
-            ref="treeRef"
-            :data="categoryTree"
-            node-key="id"
-            default-expand-all
-            :expand-on-click-node="false"
-            :current-node-key="typeof selectedCategory === 'number' ? selectedCategory : undefined"
-            highlight-current
-            @node-click="(n: CatTreeNode) => (selectedCategory = n.id)"
-          >
-            <template #default="{ data, node }">
-              <div class="tree-node-row" :class="{ 'is-selected': selectedCategory === data.id }">
-                <span class="tree-node-left">
-                  <el-icon class="folder-ico">
-                    <component :is="node.expanded && data.children.length ? FolderOpened : Folder" />
-                  </el-icon>
-                  <span class="tree-node-name" :title="`${data.name} (${data.code})`">{{ data.name }}</span>
-                </span>
-                <span class="tree-node-right">
-                  <span v-if="perms.canManageStandards.value" class="tree-node-actions">
-                    <el-button
-                      link
-                      type="primary"
-                      size="small"
-                      :icon="Edit"
-                      class="cat-action-btn"
-                      @click.stop="openEditCategory(data)"
-                    />
-                    <el-button
-                      link
-                      type="danger"
-                      size="small"
-                      :icon="Delete"
-                      class="cat-action-btn"
-                      @click.stop="handleDeleteCategory(data)"
-                    />
-                  </span>
-                  <span class="node-count">{{ countInCategory(data.id) }}</span>
-                </span>
-              </div>
-            </template>
-          </el-tree>
-        </div>
-
-        <div class="domain-panel-foot">
-          共 {{ categories.length }} 个码表目录
-        </div>
-      </div>
-    </aside>
+            :icon="Edit"
+            class="cat-action-btn"
+            @click.stop="openEditCategory(data)"
+          />
+          <el-button
+            link
+            type="danger"
+            size="small"
+            :icon="Delete"
+            class="cat-action-btn"
+            @click.stop="handleDeleteCategory(data)"
+          />
+        </template>
+      </template>
+    </DomainTreeSidebar>
 
     <el-card shadow="never" class="cs-main-panel">
       <PageHeader :title="currentCategoryTitle" description="租户级码表目录树与不可变枚举值域管理，点击码表名称进入全页详情">
@@ -511,7 +426,7 @@ onMounted(load)
           placeholder="搜索码表编码或名称"
           :prefix-icon="Search"
           clearable
-          style="width: 280px"
+          style="width: 260px"
         />
       </div>
 
@@ -572,8 +487,8 @@ onMounted(load)
           <el-form-item label="上级目录">
             <el-tree-select
               v-model="catForm.parentId"
-              :data="fullCategoryTree"
-              :props="{ value: 'id', label: 'label', children: 'children' }"
+              :data="parentCategoryOptions"
+              :props="{ value: 'id', label: 'name', children: 'children' }"
               check-strictly
               clearable
               placeholder="不选则作为顶级目录"
@@ -645,8 +560,8 @@ onMounted(load)
       <el-form-item label="所属目录">
         <el-tree-select
           v-model="form.categoryId"
-          :data="fullCategoryTree"
-          :props="{ value: 'id', label: 'label', children: 'children' }"
+          :data="categoryOptions"
+          :props="{ value: 'id', label: 'name', children: 'children' }"
           check-strictly
           clearable
           placeholder="选择码表所属分类目录（可选）"
@@ -691,175 +606,9 @@ onMounted(load)
   min-height: 100%;
 }
 
-.domain-panel {
-  flex: none;
-  width: 248px;
-  background: #ffffff;
-  border: 1px solid #edf0f5;
-  border-radius: 8px;
-  display: flex;
-  flex-direction: column;
-}
-
-.domain-panel-sticky {
-  position: sticky;
-  top: 0;
-  display: flex;
-  flex-direction: column;
-  height: calc(100vh - var(--app-header-height) - 34px);
-  max-height: 100%;
-  padding: 14px 12px 10px;
-  box-sizing: border-box;
-}
-
-.domain-panel-head {
-  flex: none;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 0 4px 10px;
-}
-
-.domain-panel-title {
-  font-size: 14px;
-  font-weight: 600;
-  color: var(--el-text-color-primary);
-}
-
-.domain-search {
-  flex: none;
-  margin-bottom: 10px;
-}
-
-.domain-quick-list {
-  flex: none;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  padding-bottom: 8px;
-  margin-bottom: 8px;
-  border-bottom: 1px solid #edf0f5;
-}
-
-.domain-quick-item {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 7px 10px;
-  border-radius: 6px;
-  font-size: 13px;
-  color: var(--el-text-color-primary);
-  cursor: pointer;
-  transition: background 0.15s, color 0.15s;
-}
-
-.domain-quick-item:hover {
-  background: #f5f7fa;
-}
-
-.domain-quick-item.active {
-  background: #e6f4ff;
-  color: #1677ff;
-  font-weight: 600;
-}
-
-.domain-tree-wrap {
-  flex: 1;
-  min-height: 0;
-  overflow-y: auto;
-  padding-right: 2px;
-}
-
-.domain-tree-wrap :deep(.el-tree-node__content) {
-  height: 34px;
-  border-radius: 6px;
-  padding-right: 8px;
-}
-
-.domain-tree-wrap :deep(.el-tree--highlight-current .el-tree-node.is-current > .el-tree-node__content) {
-  background: #e6f4ff;
-  color: #1677ff;
-  font-weight: 600;
-}
-
-.tree-node-row {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-  font-size: 13px;
-}
-
-.tree-node-left {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-}
-
-.tree-node-right {
-  flex: none;
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-}
-
-.tree-node-actions {
-  display: inline-flex;
-  align-items: center;
-  opacity: 0;
-  transition: opacity 0.15s;
-}
-
-.tree-node-row:hover .tree-node-actions {
-  opacity: 1;
-}
-
 .cat-action-btn {
   padding: 0 2px;
   margin-left: 0 !important;
-}
-
-.folder-ico {
-  flex: none;
-  color: #64748b;
-}
-
-.tree-node-row.is-selected .folder-ico {
-  color: #1677ff;
-}
-
-.tree-node-name {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.node-count {
-  flex: none;
-  font-size: 11px;
-  padding: 0 6px;
-  line-height: 18px;
-  border-radius: 9px;
-  background: #f1f5f9;
-  color: #64748b;
-}
-
-.domain-quick-item.active .node-count,
-.tree-node-row.is-selected .node-count {
-  background: #bae0ff;
-  color: #0958d9;
-}
-
-.domain-panel-foot {
-  flex: none;
-  margin-top: 8px;
-  padding: 8px 6px 0;
-  border-top: 1px solid #f1f5f9;
-  font-size: 12px;
-  color: var(--el-text-color-secondary);
 }
 
 .cs-main-panel {
@@ -874,6 +623,5 @@ onMounted(load)
 .code-link,
 .name-link {
   padding: 0;
-  font-weight: 500;
 }
 </style>

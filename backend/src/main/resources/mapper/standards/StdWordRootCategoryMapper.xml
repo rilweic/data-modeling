@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.datamodeling.standards.mapper.StdWordRootCategoryMapper">
+
+    <select id="selectAllForUpdate"
+            resultType="com.datamodeling.standards.model.entity.StdWordRootCategoryEntity">
+        SELECT id, tenant_id, code, name, sort_order
+        FROM std_word_root_category
+        WHERE tenant_id = #{tenantId}
+        ORDER BY id ASC
+        FOR UPDATE
+    </select>
+
+    <select id="selectByCodeForShare"
+            resultType="com.datamodeling.standards.model.entity.StdWordRootCategoryEntity">
+        SELECT id, tenant_id, code, name, sort_order
+        FROM std_word_root_category
+        WHERE tenant_id = #{tenantId} AND code = #{code}
+        FOR SHARE
+    </select>
+
+</mapper>

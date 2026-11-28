@@ -273,9 +273,9 @@ onMounted(load)
             <el-table-column label="最新定版引用" width="180">
               <template #default="{ row }">
                 <el-tag v-if="row.referencedInPublished" type="success" size="small" effect="light">
-                  数据元 v{{ row.latestVersion }} → 码表{{ row.publishedCodeSetVersion ? ` v${row.publishedCodeSetVersion}` : '' }}
+                  数据元 v{{ row.latestVersion }} → 码表{{ row.publishedCodeSetVersion ? ` v${row.publishedCodeSetVersion}` : '（版本未知）' }}
                 </el-tag>
-                <span v-else style="font-size: 12px; color: var(--el-text-color-secondary)">未引用</span>
+                <span v-else class="muted-text">未引用</span>
               </template>
             </el-table-column>
             <el-table-column label="当前草稿引用" width="170">
@@ -283,7 +283,7 @@ onMounted(load)
                 <el-tag v-if="row.referencedInDraft" type="warning" size="small" effect="light">
                   草稿 → 码表{{ row.draftCodeSetVersion ? ` v${row.draftCodeSetVersion}` : '（未定版）' }}
                 </el-tag>
-                <span v-else style="font-size: 12px; color: var(--el-text-color-secondary)">已改绑 / 未引用</span>
+                <span v-else class="muted-text">已改绑 / 未引用</span>
               </template>
             </el-table-column>
           </el-table>
@@ -294,6 +294,11 @@ onMounted(load)
 </template>
 
 <style scoped>
+.muted-text {
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
+}
+
 .meta-strip {
   display: flex;
   align-items: center;

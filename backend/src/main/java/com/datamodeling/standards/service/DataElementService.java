@@ -24,7 +24,6 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
-import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionTemplate;
 
@@ -43,7 +42,7 @@ public class DataElementService {
     private final EnvironmentService environmentService;
     private final GovernanceAndUserService governanceService;
     private final AuditAndOutboxWriter auditWriter;
-    private final TransactionTemplate itemTx;
+    private final TransactionTemplate itemTransaction;
 
     public DataElementService(
             StdDataElementMapper dataElementMapper,
@@ -66,8 +65,7 @@ public class DataElementService {
         this.environmentService = environmentService;
         this.governanceService = governanceService;
         this.auditWriter = auditWriter;
-        this.itemTx = new TransactionTemplate(transactionManager);
-        this.itemTx.setPropagationBehavior(TransactionDefinition.PROPAGATION_NESTED);
+        this.itemTransaction = BatchPublishSupport.nestedTransactionTemplate(transactionManager);
     }
 
     public record DataElementDraftCommand(
@@ -228,33 +226,29 @@ public class DataElementService {
 
     public BatchStandardPublishResult batchPublish(RequestContext ctx, List<Long> ids) {
         List<Long> uniqueIds = BatchPublishSupport.validateAndDeduplicateIds(ids, "数据元");
-        List<BatchStandardActionItem> items = new ArrayList<>(uniqueIds.size());
-        int ok = 0, skip = 0, fail = 0;
+        return BatchPublishSupport.publishEach(uniqueIds, "数据元",
+                id -> describeBatchTarget(ctx.tenantId(), id),
+                id -> {
+                    DataElementVersionSnapshot ver = itemTransaction.execute(tx -> publishInternal(ctx, id));
+                    return new BatchStandardActionItem(id,
+                            ver != null ? ver.code() : null,
+                            ver != null ? ver.cnName() : null,
+                            "SUCCEEDED",
+                            "已发布不可变版本 v" + (ver != null ? ver.versionNo() : ""));
+                },
+                (target, ex) -> log.error("Batch publish data element failed: tenantId={}, dataElementId={}",
+                        ctx.tenantId(), target.id(), ex));
+    }
 
-        for (Long id : uniqueIds) {
-            StdDataElementEntity header = dataElementMapper.selectOne(Wrappers.<StdDataElementEntity>lambdaQuery()
-                    .select(StdDataElementEntity::getId, StdDataElementEntity::getCode, StdDataElementEntity::getCnName)
-                    .eq(StdDataElementEntity::getTenantId, ctx.tenantId())
-                    .eq(StdDataElementEntity::getId, id)
-                    .last("LIMIT 1"));
-            String code = header != null ? header.getCode() : ("#" + id);
-            String name = header != null ? header.getCnName() : "-";
-            try {
-                DataElementVersionSnapshot ver = itemTx.execute(tx -> publishInternal(ctx, id));
-                ok++;
-                items.add(new BatchStandardActionItem(id, code, name, "SUCCEEDED",
-                        "已发布不可变版本 v" + (ver != null ? ver.versionNo() : "")));
-            } catch (DomainException dex) {
-                fail++;
-                items.add(new BatchStandardActionItem(id, code, name, "FAILED", dex.getMessage()));
-            } catch (Exception ex) {
-                log.error("Batch publish data element failed: tenantId={}, dataElementId={}", ctx.tenantId(), id, ex);
-                fail++;
-                items.add(new BatchStandardActionItem(id, code, name, "FAILED",
-                        BatchPublishSupport.genericFailureMessage("数据元", id)));
-            }
-        }
-        return new BatchStandardPublishResult(uniqueIds.size(), ok, skip, fail, items);
+    private BatchPublishSupport.BatchTarget describeBatchTarget(long tenantId, long id) {
+        StdDataElementEntity header = dataElementMapper.selectOne(Wrappers.<StdDataElementEntity>lambdaQuery()
+                .select(StdDataElementEntity::getId, StdDataElementEntity::getCode, StdDataElementEntity::getCnName)
+                .eq(StdDataElementEntity::getTenantId, tenantId)
+                .eq(StdDataElementEntity::getId, id)
+                .last("LIMIT 1"));
+        return header == null
+                ? new BatchPublishSupport.BatchTarget(id, "#" + id, "-")
+                : new BatchPublishSupport.BatchTarget(id, header.getCode(), header.getCnName());
     }
 
     private DataElementVersionSnapshot publishInternal(RequestContext ctx, long dataElementId) {

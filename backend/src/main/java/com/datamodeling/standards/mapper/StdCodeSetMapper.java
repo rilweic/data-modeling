@@ -14,7 +14,7 @@ public interface StdCodeSetMapper extends BaseMapper<StdCodeSetEntity> {
 
     StdCodeSetEntity selectHeaderForUpdate(@Param("tenantId") long tenantId, @Param("codeSetId") long codeSetId);
 
-    long countByCategoryIdForShare(@Param("tenantId") long tenantId, @Param("categoryId") long categoryId);
+    long countByCategoryId(@Param("tenantId") long tenantId, @Param("categoryId") long categoryId);
 
     List<CodeSetReferenceRow> listReferencingDataElements(@Param("tenantId") long tenantId, @Param("codeSetId") long codeSetId);
 
@@ -28,9 +28,9 @@ public interface StdCodeSetMapper extends BaseMapper<StdCodeSetEntity> {
         private String enName;
         private Integer latestVersion;
         private String status;
-        private Integer referencedInDraft;
+        private boolean referencedInDraft;
         private Integer draftCodeSetVersion;
-        private Integer referencedInPublished;
+        private boolean referencedInPublished;
         private Integer publishedCodeSetVersion;
     }
 

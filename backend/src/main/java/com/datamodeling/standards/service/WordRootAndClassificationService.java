@@ -28,7 +28,6 @@ import org.springframework.dao.DuplicateKeyException;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
-import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionTemplate;
 
@@ -39,6 +38,12 @@ import java.util.*;
 public class WordRootAndClassificationService {
 
     private record DefaultCategorySeed(String code, String name, int sortOrder) {}
+
+    /** 审计操作人：系统自动初始化数据时使用，避免散落字面量（§12.2）。 */
+    private static final String SYSTEM_ACTOR = "system";
+
+    /** 分类编码保留字：新建分类禁止使用，查询时表示"全部分类"。 */
+    private static final String ALL_CATEGORY_CODE = "ALL";
 
     private static final List<DefaultCategorySeed> DEFAULT_WORD_ROOT_CATEGORIES = List.of(
             new DefaultCategorySeed("COMMON", "通用基础", 10),
@@ -54,7 +59,7 @@ public class WordRootAndClassificationService {
     private final StdCodeSetCategoryMapper codeSetCategoryMapper;
     private final StdCodeSetMapper codeSetMapper;
     private final AuditAndOutboxWriter auditWriter;
-    private final TransactionTemplate itemTx;
+    private final TransactionTemplate itemTransaction;
     private final WordRootTranslator translator = new WordRootTranslator();
 
     public WordRootAndClassificationService(
@@ -72,10 +77,13 @@ public class WordRootAndClassificationService {
         this.codeSetCategoryMapper = codeSetCategoryMapper;
         this.codeSetMapper = codeSetMapper;
         this.auditWriter = auditWriter;
-        this.itemTx = new TransactionTemplate(transactionManager);
-        this.itemTx.setPropagationBehavior(TransactionDefinition.PROPAGATION_NESTED);
+        this.itemTransaction = BatchPublishSupport.nestedTransactionTemplate(transactionManager);
     }
 
+    /**
+     * 历史租户可能还没有任何词根分类，首个读取请求负责补齐默认分类；种子写入与查询同事务，
+     * 避免返回空列表导致前端无法选择分类。
+     */
     @Transactional
     public List<WordRootCategory> listWordRootCategories(long tenantId) {
         List<StdWordRootCategoryEntity> rows = wordRootCategoryMapper.selectList(Wrappers.<StdWordRootCategoryEntity>lambdaQuery()
@@ -83,7 +91,7 @@ public class WordRootAndClassificationService {
                 .orderByAsc(StdWordRootCategoryEntity::getSortOrder)
                 .orderByAsc(StdWordRootCategoryEntity::getId));
         if (rows.isEmpty()) {
-            seedDefaultWordRootCategories(tenantId, "system");
+            seedDefaultWordRootCategories(tenantId, SYSTEM_ACTOR);
             rows = wordRootCategoryMapper.selectList(Wrappers.<StdWordRootCategoryEntity>lambdaQuery()
                     .eq(StdWordRootCategoryEntity::getTenantId, tenantId)
                     .orderByAsc(StdWordRootCategoryEntity::getSortOrder)
@@ -99,7 +107,7 @@ public class WordRootAndClassificationService {
     @Transactional
     public WordRootCategory createWordRootCategory(RequestContext ctx, String code, String name, Integer sortOrder) {
         String normCode = code.trim().toUpperCase(Locale.ROOT);
-        if ("ALL".equals(normCode)) {
+        if (ALL_CATEGORY_CODE.equals(normCode)) {
             throw new DomainException(HttpStatus.BAD_REQUEST, "编码 ALL 为系统保留字，请使用其他编码");
         }
         if (!normCode.matches("^[A-Z][A-Z0-9_]{1,31}$")) {
@@ -153,22 +161,17 @@ public class WordRootAndClassificationService {
 
     @Transactional
     public void deleteWordRootCategory(RequestContext ctx, long id) {
-        StdWordRootCategoryEntity existing = wordRootCategoryMapper.selectOne(Wrappers.<StdWordRootCategoryEntity>lambdaQuery()
-                .eq(StdWordRootCategoryEntity::getTenantId, ctx.tenantId())
-                .eq(StdWordRootCategoryEntity::getId, id)
-                .last("LIMIT 1"));
-        if (existing == null) {
-            throw new DomainException(HttpStatus.NOT_FOUND, "词根分类不存在: " + id);
-        }
-        Long total = wordRootCategoryMapper.selectCount(Wrappers.<StdWordRootCategoryEntity>lambdaQuery()
-                .eq(StdWordRootCategoryEntity::getTenantId, ctx.tenantId()));
-        if (total != null && total <= 1L) {
+        // 锁定本租户全部词根分类：并发删除串行化，避免两个请求同时通过"至少保留一个"校验
+        List<StdWordRootCategoryEntity> locked = wordRootCategoryMapper.selectAllForUpdate(ctx.tenantId());
+        StdWordRootCategoryEntity existing = locked.stream()
+                .filter(c -> c.getId() != null && c.getId() == id)
+                .findFirst()
+                .orElseThrow(() -> new DomainException(HttpStatus.NOT_FOUND, "词根分类不存在: " + id));
+        if (locked.size() <= 1) {
             throw new DomainException(HttpStatus.CONFLICT, "系统至少需保留一个词根分类");
         }
-        Long used = wordRootMapper.selectCount(Wrappers.<StdWordRootEntity>lambdaQuery()
-                .eq(StdWordRootEntity::getTenantId, ctx.tenantId())
-                .eq(StdWordRootEntity::getCategory, existing.getCode()));
-        if (used != null && used > 0L) {
+        long used = wordRootMapper.countByCategoryForShare(ctx.tenantId(), existing.getCode());
+        if (used > 0L) {
             throw new DomainException(HttpStatus.CONFLICT, "该分类下还有 " + used + " 个词根，请先调整词根分类后再删除");
         }
         wordRootCategoryMapper.delete(Wrappers.<StdWordRootCategoryEntity>lambdaQuery()
@@ -186,7 +189,7 @@ public class WordRootAndClassificationService {
         LambdaQueryWrapper<StdWordRootEntity> qw = Wrappers.<StdWordRootEntity>lambdaQuery()
                 .eq(StdWordRootEntity::getTenantId, tenantId)
                 .orderByDesc(StdWordRootEntity::getId);
-        if (category != null && !category.isBlank() && !"ALL".equalsIgnoreCase(category.trim())) {
+        if (category != null && !category.isBlank() && !ALL_CATEGORY_CODE.equalsIgnoreCase(category.trim())) {
             qw.eq(StdWordRootEntity::getCategory, category.trim().toUpperCase(Locale.ROOT));
         }
         if (keyword != null && !keyword.isBlank()) {
@@ -210,6 +213,7 @@ public class WordRootAndClassificationService {
         String normalizedAbbr = enAbbr.trim().toLowerCase(Locale.ROOT);
         String finalStatus = (status == null || status.isBlank()) ? "PUBLISHED" : status.trim().toUpperCase(Locale.ROOT);
         String finalCategory = resolveAndValidateWordRootCategory(ctx, category);
+        lockWordRootCategoryForShare(ctx.tenantId(), finalCategory);
 
         StdWordRootEntity entity = new StdWordRootEntity();
         entity.setTenantId(ctx.tenantId());
@@ -248,6 +252,7 @@ public class WordRootAndClassificationService {
     public WordRoot updateWordRootCategoryAssignment(RequestContext ctx, long id, String category) {
         WordRoot before = getWordRoot(ctx.tenantId(), id);
         String nextCategory = resolveAndValidateWordRootCategory(ctx, category);
+        lockWordRootCategoryForShare(ctx.tenantId(), nextCategory);
         wordRootMapper.update(null, Wrappers.<StdWordRootEntity>lambdaUpdate()
                 .set(StdWordRootEntity::getCategory, nextCategory)
                 .set(StdWordRootEntity::getUpdatedBy, ctx.actorId())
@@ -262,40 +267,22 @@ public class WordRootAndClassificationService {
 
     public BatchStandardPublishResult batchPublishWordRoots(RequestContext ctx, List<Long> ids) {
         List<Long> uniqueIds = BatchPublishSupport.validateAndDeduplicateIds(ids, "词根");
-        List<BatchStandardActionItem> items = new ArrayList<>(uniqueIds.size());
-        int ok = 0, skip = 0, fail = 0;
+        return BatchPublishSupport.publishEach(uniqueIds, "词根",
+                id -> describeBatchTarget(ctx.tenantId(), id),
+                id -> itemTransaction.execute(tx -> publishSingleWordRootInTx(ctx, id)),
+                (target, ex) -> log.error("Batch publish word root failed: tenantId={}, wordRootId={}",
+                        ctx.tenantId(), target.id(), ex));
+    }
 
-        for (Long id : uniqueIds) {
-            StdWordRootEntity snapshot = wordRootMapper.selectOne(Wrappers.<StdWordRootEntity>lambdaQuery()
-                    .select(StdWordRootEntity::getId, StdWordRootEntity::getEnAbbr, StdWordRootEntity::getCnName)
-                    .eq(StdWordRootEntity::getTenantId, ctx.tenantId())
-                    .eq(StdWordRootEntity::getId, id)
-                    .last("LIMIT 1"));
-            String code = snapshot != null ? snapshot.getEnAbbr() : ("#" + id);
-            String name = snapshot != null ? snapshot.getCnName() : "-";
-            try {
-                BatchStandardActionItem item = itemTx.execute(tx -> publishSingleWordRootInTx(ctx, id));
-                if (item != null) {
-                    items.add(item);
-                    if ("SUCCEEDED".equals(item.outcome())) {
-                        ok++;
-                    } else if ("SKIPPED".equals(item.outcome())) {
-                        skip++;
-                    } else {
-                        fail++;
-                    }
-                }
-            } catch (DomainException dex) {
-                fail++;
-                items.add(new BatchStandardActionItem(id, code, name, "FAILED", dex.getMessage()));
-            } catch (Exception ex) {
-                log.error("Batch publish word root failed: tenantId={}, wordRootId={}", ctx.tenantId(), id, ex);
-                fail++;
-                items.add(new BatchStandardActionItem(id, code, name, "FAILED",
-                        BatchPublishSupport.genericFailureMessage("词根", id)));
-            }
-        }
-        return new BatchStandardPublishResult(uniqueIds.size(), ok, skip, fail, items);
+    private BatchPublishSupport.BatchTarget describeBatchTarget(long tenantId, long id) {
+        StdWordRootEntity snapshot = wordRootMapper.selectOne(Wrappers.<StdWordRootEntity>lambdaQuery()
+                .select(StdWordRootEntity::getId, StdWordRootEntity::getEnAbbr, StdWordRootEntity::getCnName)
+                .eq(StdWordRootEntity::getTenantId, tenantId)
+                .eq(StdWordRootEntity::getId, id)
+                .last("LIMIT 1"));
+        return snapshot == null
+                ? new BatchPublishSupport.BatchTarget(id, "#" + id, "-")
+                : new BatchPublishSupport.BatchTarget(id, snapshot.getEnAbbr(), snapshot.getCnName());
     }
 
     private BatchStandardActionItem publishSingleWordRootInTx(RequestContext ctx, long id) {
@@ -344,6 +331,7 @@ public class WordRootAndClassificationService {
         WordRoot before = getWordRoot(ctx.tenantId(), id);
         String finalStatus = (status == null || status.isBlank()) ? before.status() : status.trim().toUpperCase(Locale.ROOT);
         String finalCategory = (category == null || category.isBlank()) ? before.category() : resolveAndValidateWordRootCategory(ctx, category);
+        lockWordRootCategoryForShare(ctx.tenantId(), finalCategory);
         wordRootMapper.update(null, Wrappers.<StdWordRootEntity>lambdaUpdate()
                 .set(StdWordRootEntity::getCnName, cnName.trim())
                 .set(StdWordRootEntity::getEnFull, enFull.trim())
@@ -377,21 +365,14 @@ public class WordRootAndClassificationService {
                 .toList();
     }
 
-    public boolean existsCodeSetCategory(long tenantId, long categoryId) {
-        Long cnt = codeSetCategoryMapper.selectCount(Wrappers.<StdCodeSetCategoryEntity>lambdaQuery()
-                .eq(StdCodeSetCategoryEntity::getTenantId, tenantId)
-                .eq(StdCodeSetCategoryEntity::getId, categoryId));
-        return cnt != null && cnt > 0L;
-    }
-
     @Transactional
     public CodeSetCategory createCodeSetCategory(RequestContext ctx, Long parentId, String code, String name, Integer sortOrder) {
         String normCode = code.trim().toUpperCase(Locale.ROOT);
         if (!normCode.matches("^[A-Z][A-Z0-9_]{1,62}$")) {
             throw new DomainException(HttpStatus.BAD_REQUEST, "目录编码须以大写字母开头，仅含大写字母/数字/下划线");
         }
-        List<StdCodeSetCategoryEntity> locked = codeSetCategoryMapper.selectAllForUpdate(ctx.tenantId());
-        if (parentId != null && locked.stream().noneMatch(c -> parentId.equals(c.getId()))) {
+        Map<Long, StdCodeSetCategoryEntity> byId = lockCodeSetCategoryTree(ctx.tenantId());
+        if (parentId != null && !byId.containsKey(parentId)) {
             throw new DomainException(HttpStatus.BAD_REQUEST, "父级码表目录不存在: " + parentId);
         }
         StdCodeSetCategoryEntity entity = new StdCodeSetCategoryEntity();
@@ -417,11 +398,7 @@ public class WordRootAndClassificationService {
     @Transactional
     public CodeSetCategory updateCodeSetCategory(RequestContext ctx, long id, Long parentId, String name, Integer sortOrder) {
         // Lock the tenant's category tree in deterministic ID order so concurrent A->B and B->A moves serialize cleanly
-        List<StdCodeSetCategoryEntity> locked = codeSetCategoryMapper.selectAllForUpdate(ctx.tenantId());
-        Map<Long, StdCodeSetCategoryEntity> byId = new HashMap<>(locked.size());
-        for (StdCodeSetCategoryEntity c : locked) {
-            byId.put(c.getId(), c);
-        }
+        Map<Long, StdCodeSetCategoryEntity> byId = lockCodeSetCategoryTree(ctx.tenantId());
         StdCodeSetCategoryEntity existing = byId.get(id);
         if (existing == null) {
             throw new DomainException(HttpStatus.NOT_FOUND, "码表目录不存在: " + id);
@@ -460,16 +437,15 @@ public class WordRootAndClassificationService {
     @Transactional
     public void deleteCodeSetCategory(RequestContext ctx, long id) {
         // Lock category tree first (same lock order: category -> code_set) to serialize against concurrent moves/assignments
-        List<StdCodeSetCategoryEntity> locked = codeSetCategoryMapper.selectAllForUpdate(ctx.tenantId());
-        boolean exists = locked.stream().anyMatch(c -> c.getId() != null && c.getId() == id);
-        if (!exists) {
+        Map<Long, StdCodeSetCategoryEntity> byId = lockCodeSetCategoryTree(ctx.tenantId());
+        if (!byId.containsKey(id)) {
             throw new DomainException(HttpStatus.NOT_FOUND, "码表目录不存在: " + id);
         }
-        boolean hasChildren = locked.stream().anyMatch(c -> c.getParentId() != null && c.getParentId() == id);
+        boolean hasChildren = byId.values().stream().anyMatch(c -> c.getParentId() != null && c.getParentId() == id);
         if (hasChildren) {
             throw new DomainException(HttpStatus.CONFLICT, "该目录下存在子目录，请先删除子目录");
         }
-        long used = codeSetMapper.countByCategoryIdForShare(ctx.tenantId(), id);
+        long used = codeSetMapper.countByCategoryId(ctx.tenantId(), id);
         if (used > 0L) {
             throw new DomainException(HttpStatus.CONFLICT, "该目录下还有 " + used + " 个码表，请先移出后再删除目录");
         }
@@ -478,6 +454,26 @@ public class WordRootAndClassificationService {
                 .eq(StdCodeSetCategoryEntity::getId, id));
         auditWriter.recordAudit(ctx.tenantId(), null, ctx.actorId(), "DELETE_CODE_SET_CATEGORY",
                 "CODE_SET_CATEGORY", String.valueOf(id), null, "DELETED", null);
+    }
+
+    private Map<Long, StdCodeSetCategoryEntity> lockCodeSetCategoryTree(long tenantId) {
+        List<StdCodeSetCategoryEntity> locked = codeSetCategoryMapper.selectAllForUpdate(tenantId);
+        Map<Long, StdCodeSetCategoryEntity> byId = new HashMap<>(locked.size());
+        for (StdCodeSetCategoryEntity c : locked) {
+            byId.put(c.getId(), c);
+        }
+        return byId;
+    }
+
+    /**
+     * 对词根分类持共享锁并二次确认存在性：防止在无锁校验后被并发删除（TOCTOU），
+     * 同时让并发删除分类的 FOR UPDATE 等待本事务提交后再做引用计数。
+     */
+    private void lockWordRootCategoryForShare(long tenantId, String code) {
+        StdWordRootCategoryEntity locked = wordRootCategoryMapper.selectByCodeForShare(tenantId, code);
+        if (locked == null) {
+            throw new DomainException(HttpStatus.BAD_REQUEST, "词根分类不存在：" + code);
+        }
     }
 
     // ==================== Classifications ====================

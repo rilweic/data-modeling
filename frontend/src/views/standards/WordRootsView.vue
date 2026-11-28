@@ -80,8 +80,6 @@ const filteredRows = computed(() => {
   return rows.value.filter((r) => (r.category || 'COMMON') === activeCategory.value)
 })
 
-const totalCount = computed(() => rows.value.length)
-
 const categoryCounts = computed(() => {
   const counts: Record<string, number> = {}
   for (const c of categories.value) counts[c.code] = 0
@@ -323,7 +321,7 @@ onMounted(load)
           :class="{ active: activeCategory === ALL_CATEGORY }"
           @click="activeCategory = ALL_CATEGORY"
         >
-          全部 <span class="cat-cnt">{{ totalCount }}</span>
+          全部 <span class="cat-cnt">{{ rows.length }}</span>
         </button>
         <button
           v-for="c in categories"
@@ -444,9 +442,9 @@ onMounted(load)
         <el-input v-model="catForm.name" placeholder="分类名称，如 财务专用" style="flex: 1" />
         <el-input-number v-model="catForm.sortOrder" :min="0" :max="9999" :step="10" controls-position="right" style="width: 110px" />
         <el-button type="primary" :loading="catSaving" @click="submitCategory">
-          {{ editingCatId ? '保存修改' : '新增分类' }}
+          {{ editingCatId !== null ? '保存修改' : '新增分类' }}
         </el-button>
-        <el-button v-if="editingCatId" @click="resetCatForm">取消</el-button>
+        <el-button v-if="editingCatId !== null" @click="resetCatForm">取消</el-button>
       </div>
 
       <el-table :data="categories" size="small" border max-height="360">

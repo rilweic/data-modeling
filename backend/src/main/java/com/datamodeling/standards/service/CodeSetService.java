@@ -31,7 +31,6 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
-import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionTemplate;
 
@@ -50,7 +49,7 @@ public class CodeSetService {
     private final GovernanceAndUserService governanceService;
     private final ObjectMapper objectMapper;
     private final AuditAndOutboxWriter auditWriter;
-    private final TransactionTemplate itemTx;
+    private final TransactionTemplate itemTransaction;
 
     public CodeSetService(
             StdCodeSetMapper codeSetMapper,
@@ -73,8 +72,7 @@ public class CodeSetService {
         this.governanceService = governanceService;
         this.objectMapper = objectMapper;
         this.auditWriter = auditWriter;
-        this.itemTx = new TransactionTemplate(transactionManager);
-        this.itemTx.setPropagationBehavior(TransactionDefinition.PROPAGATION_NESTED);
+        this.itemTransaction = BatchPublishSupport.nestedTransactionTemplate(transactionManager);
     }
 
     public List<CodeSetSummary> listCodeSets(long tenantId) {
@@ -165,11 +163,11 @@ public class CodeSetService {
     }
 
     @Transactional
-    public CodeSetDraftView saveDraft(RequestContext ctx, long codeSetId, Long categoryId, boolean updateCategory,
+    public CodeSetDraftView saveDraft(RequestContext ctx, long codeSetId, Long categoryId, boolean categoryIdSpecified,
                                       String name, List<CodeSetItemInput> items,
                                       String changeSummary, int expectedLockVersion) {
         // Lock target category FOR SHARE before locking code set header (consistent lock order: category -> code_set)
-        if (updateCategory) {
+        if (categoryIdSpecified) {
             validateCategoryIfPresent(ctx.tenantId(), categoryId);
         }
         // Coordinate on parent header row lock (same lock order as createApproval and publish)
@@ -180,7 +178,7 @@ public class CodeSetService {
         if ("DEPRECATED".equalsIgnoreCase(header.getStatus())) {
             throw new DomainException(HttpStatus.CONFLICT, "码表 #" + codeSetId + " 已废弃，禁止修改草稿");
         }
-        if (updateCategory) {
+        if (categoryIdSpecified) {
             codeSetMapper.update(null, Wrappers.<StdCodeSetEntity>lambdaUpdate()
                     .set(StdCodeSetEntity::getCategoryId, categoryId)
                     .set(StdCodeSetEntity::getUpdatedBy, ctx.actorId())
@@ -204,33 +202,29 @@ public class CodeSetService {
 
     public BatchStandardPublishResult batchPublish(RequestContext ctx, List<Long> ids) {
         List<Long> uniqueIds = BatchPublishSupport.validateAndDeduplicateIds(ids, "码表");
-        List<BatchStandardActionItem> items = new ArrayList<>(uniqueIds.size());
-        int ok = 0, skip = 0, fail = 0;
+        return BatchPublishSupport.publishEach(uniqueIds, "码表",
+                id -> describeBatchTarget(ctx.tenantId(), id),
+                id -> {
+                    CodeSetVersionSnapshot ver = itemTransaction.execute(tx -> publishInternal(ctx, id));
+                    return new BatchStandardActionItem(id,
+                            ver != null ? ver.code() : null,
+                            ver != null ? ver.name() : null,
+                            "SUCCEEDED",
+                            "已发布不可变版本 v" + (ver != null ? ver.versionNo() : ""));
+                },
+                (target, ex) -> log.error("Batch publish code set failed: tenantId={}, codeSetId={}",
+                        ctx.tenantId(), target.id(), ex));
+    }
 
-        for (Long id : uniqueIds) {
-            StdCodeSetEntity header = codeSetMapper.selectOne(Wrappers.<StdCodeSetEntity>lambdaQuery()
-                    .select(StdCodeSetEntity::getId, StdCodeSetEntity::getCode, StdCodeSetEntity::getName)
-                    .eq(StdCodeSetEntity::getTenantId, ctx.tenantId())
-                    .eq(StdCodeSetEntity::getId, id)
-                    .last("LIMIT 1"));
-            String code = header != null ? header.getCode() : ("#" + id);
-            String name = header != null ? header.getName() : "-";
-            try {
-                CodeSetVersionSnapshot ver = itemTx.execute(tx -> publishInternal(ctx, id));
-                ok++;
-                items.add(new BatchStandardActionItem(id, code, name, "SUCCEEDED",
-                        "已发布不可变版本 v" + (ver != null ? ver.versionNo() : "")));
-            } catch (DomainException dex) {
-                fail++;
-                items.add(new BatchStandardActionItem(id, code, name, "FAILED", dex.getMessage()));
-            } catch (Exception ex) {
-                log.error("Batch publish code set failed: tenantId={}, codeSetId={}", ctx.tenantId(), id, ex);
-                fail++;
-                items.add(new BatchStandardActionItem(id, code, name, "FAILED",
-                        BatchPublishSupport.genericFailureMessage("码表", id)));
-            }
-        }
-        return new BatchStandardPublishResult(uniqueIds.size(), ok, skip, fail, items);
+    private BatchPublishSupport.BatchTarget describeBatchTarget(long tenantId, long id) {
+        StdCodeSetEntity header = codeSetMapper.selectOne(Wrappers.<StdCodeSetEntity>lambdaQuery()
+                .select(StdCodeSetEntity::getId, StdCodeSetEntity::getCode, StdCodeSetEntity::getName)
+                .eq(StdCodeSetEntity::getTenantId, tenantId)
+                .eq(StdCodeSetEntity::getId, id)
+                .last("LIMIT 1"));
+        return header == null
+                ? new BatchPublishSupport.BatchTarget(id, "#" + id, "-")
+                : new BatchPublishSupport.BatchTarget(id, header.getCode(), header.getName());
     }
 
     private CodeSetVersionSnapshot publishInternal(RequestContext ctx, long codeSetId) {
@@ -328,10 +322,11 @@ public class CodeSetService {
                         r.getCnName(),
                         r.getEnName(),
                         r.getLatestVersion() == null ? 0 : r.getLatestVersion(),
-                        r.getReferencedInDraft() != null && r.getReferencedInDraft() > 0,
+                        r.isReferencedInDraft(),
                         r.getDraftCodeSetVersion(),
-                        r.getReferencedInPublished() != null && r.getReferencedInPublished() > 0,
+                        r.isReferencedInPublished(),
                         r.getPublishedCodeSetVersion(),
+                        r.getDraftCodeSetVersion(),
                         r.getStatus()
                 ))
                 .toList();
