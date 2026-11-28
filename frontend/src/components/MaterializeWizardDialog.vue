@@ -1,22 +1,21 @@
 <script setup lang="ts">
 import { ArrowLeft, Check, Download, Promotion, Refresh } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox, type TableInstance } from 'element-plus'
-import { computed, nextTick, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, reactive, ref, watch } from 'vue'
 import {
   publishApi,
-  type CommitBatchResult,
   type EnvControlMode,
   type EnvDeploymentView,
   type EnvironmentView,
   type LayerView,
   type MaterializePreviewItem,
-  type MaterializePreviewResult,
   type ModelTableSummary,
   type PublishPlanView,
   type SubjectAreaView,
 } from '../api/modeling'
 import { usePermissions } from '../utils/rbac'
 import { buildSqlBundle, triggerSqlDownload } from '../utils/sqlBundle'
+import { useMaterializeWorkflow } from './materializeWorkflow'
 import SubjectAreaTreeSelect from './SubjectAreaTreeSelect.vue'
 
 const props = defineProps<{
@@ -41,12 +40,15 @@ const emit = defineEmits<{
 const perms = usePermissions()
 const pickerTableRef = ref<TableInstance>()
 
-// Stage: 'pick' (only when no tables pre-selected) -> 'preview' (read-only dry-run) -> 'receipt' (after commit)
-const stage = ref<'pick' | 'preview' | 'receipt'>('preview')
+const workflow = useMaterializeWorkflow()
+const { busy: committing, currentPreview: previewResult, result: commitResult, error: previewError } = workflow
+const stage = computed(() => {
+  const phase = workflow.phase.value
+  return phase === 'pick' || phase === 'receipt' ? phase : 'preview'
+})
+const previewLoading = computed(() => workflow.phase.value === 'loading')
 const enteredViaPreselect = ref(false)
-
-const previewLoading = ref(false)
-const committing = ref(false)
+onBeforeUnmount(workflow.reset)
 
 const environmentId = ref<number>(1)
 const subjectAreaFilter = ref<number | null>(null)
@@ -57,8 +59,6 @@ const customVersions = reactive<Record<number, number>>({})
 const remark = ref('')
 const confirmHighRisk = ref(false)
 
-const previewResult = ref<MaterializePreviewResult | null>(null)
-const commitResult = ref<CommitBatchResult | null>(null)
 const committedAction = ref<'DIRECT_EXEC' | 'EXPORT_SQL'>('DIRECT_EXEC')
 const lastDownloadedSql = ref('')
 const lastDownloadedFilename = ref('')
@@ -208,9 +208,10 @@ function syncTableSelectionUI() {
   nextTick(() => {
     const tbl = pickerTableRef.value
     if (!tbl) return
+    const selected = new Set(selectedIds.value)
     tbl.clearSelection()
     for (const row of candidateTables.value) {
-      if (selectedIds.value.includes(row.id)) {
+      if (selected.has(row.id)) {
         tbl.toggleRowSelection(row, true)
       }
     }
@@ -248,23 +249,14 @@ async function runDryRunPreview() {
     ElMessage.warning('请至少选择一张已定版模型表')
     return
   }
-  stage.value = 'preview'
-  previewLoading.value = true
   confirmHighRisk.value = false
-  try {
-    previewResult.value = await publishApi.previewMaterialize({
-      environmentId: environmentId.value,
-      items: buildItemsPayload(selectedIds.value),
-    })
-  } catch (e: any) {
-    ElMessage.error(e.message)
-  } finally {
-    previewLoading.value = false
-  }
+  const envId = environmentId.value
+  const items = buildItemsPayload(selectedIds.value)
+  await workflow.preview(envId, () => publishApi.previewMaterialize({ environmentId: envId, items }))
 }
 
 async function switchEnvironment(envId: number) {
-  if (environmentId.value === envId) return
+  if (committing.value || environmentId.value === envId) return
   environmentId.value = envId
   if (stage.value === 'preview') {
     await runDryRunPreview()
@@ -272,39 +264,42 @@ async function switchEnvironment(envId: number) {
 }
 
 async function handleCommit(action: 'DIRECT_EXEC' | 'EXPORT_SQL', safeOnly = false) {
-  const targetItems = safeOnly ? safeChangedItems.value : changedItems.value
-  if (!targetItems.length) {
-    ElMessage.warning('没有可执行的待变更表')
+  if (workflow.phase.value !== 'ready') return
+  const env = currentEnv.value
+  const envId = environmentId.value
+  const items = safeOnly ? safeChangedItems.value : changedItems.value
+  if (!items.length || !env || env.id !== envId) return
+  const includesHighRisk = items.some((item) => item.highRisk)
+  if (action === 'DIRECT_EXEC' && includesHighRisk && !confirmHighRisk.value) {
+    ElMessage.warning('本批包含高危变更，请先勾选下方高危风险确认')
     return
   }
-  const env = currentEnv.value
-  if (action === 'DIRECT_EXEC') {
-    const includesHighRisk = targetItems.some((i) => i.highRisk)
-    if (includesHighRisk && !confirmHighRisk.value) {
-      ElMessage.warning('本批包含高危变更，请先勾选下方高危风险确认')
-      return
-    }
-    try {
-      await ElMessageBox.confirm(
-        `确认立即在「${env?.envCode}（${env?.envName || env?.envCode}）」直连执行这 ${targetItems.length} 张表的 DDL 变更？`,
-        '确认直连同步物化',
-        { type: includesHighRisk ? 'error' : 'warning', confirmButtonText: '确认执行', cancelButtonText: '取消' }
-      )
-    } catch {
-      return
-    }
+  const payload = {
+    environmentId: envId,
+    items: items.map((item) => ({ modelTableId: item.modelTableId, modelVersionNo: item.modelVersionNo })),
+    action,
+    remark: remark.value.trim() || undefined,
+    confirmHighRisk: confirmHighRisk.value,
   }
-
-  committing.value = true
   try {
-    const res = await publishApi.commitBatch({
-      environmentId: environmentId.value,
-      items: targetItems.map((i) => ({ modelTableId: i.modelTableId, modelVersionNo: i.modelVersionNo })),
-      action,
-      remark: remark.value.trim() || undefined,
-      confirmHighRisk: confirmHighRisk.value,
+    const res = await workflow.submit(envId, async () => {
+      if (action !== 'DIRECT_EXEC') return true
+      try {
+        await ElMessageBox.confirm(
+          `确认立即在「${env.envCode}（${env.envName || env.envCode}）」直连执行这 ${items.length} 张表的 DDL 变更？`,
+          '确认直连同步物化',
+          { type: includesHighRisk ? 'error' : 'warning', confirmButtonText: '确认执行', cancelButtonText: '取消' },
+        )
+        return true
+      } catch {
+        return false
+      }
+    }, async () => {
+      const response = await publishApi.commitBatch(payload)
+      emit('completed')
+      return response
     })
-    commitResult.value = res
+    if (!res) return
     committedAction.value = action
 
     if (action === 'EXPORT_SQL' && res.batch && res.batch.plans.length) {
@@ -329,12 +324,8 @@ async function handleCommit(action: 'DIRECT_EXEC' | 'EXPORT_SQL', safeOnly = fal
       }
     }
 
-    stage.value = 'receipt'
-    emit('completed')
   } catch (e: any) {
     ElMessage.error(e.message)
-  } finally {
-    committing.value = false
   }
 }
 
@@ -356,9 +347,8 @@ async function copyDownloadedSql() {
 watch(
   () => props.modelValue,
   async (visible) => {
+    workflow.reset()
     if (!visible) return
-    previewResult.value = null
-    commitResult.value = null
     remark.value = ''
     confirmHighRisk.value = false
     lastDownloadedSql.value = ''
@@ -384,7 +374,6 @@ watch(
       // Skip table picking entirely — jump straight to live read-only preview!
       await runDryRunPreview()
     } else {
-      stage.value = 'pick'
       selectedIds.value = candidateTables.value
         .filter((t) => envSyncStatus(t).kind !== 'SYNCED')
         .map((t) => t.id)
@@ -420,6 +409,7 @@ watch([subjectAreaFilter, layerFilter], () => {
             active: environmentId === env.id,
             'is-controlled': env.controlMode !== 'DIRECT',
           }"
+          :disabled="committing"
           @click="switchEnvironment(env.id)"
         >
           <div class="env-card-top">
@@ -514,17 +504,18 @@ watch([subjectAreaFilter, layerFilter], () => {
           <span>{{ controlModeBadge(currentEnv?.controlMode).hint }}</span>
         </div>
         <div class="banner-actions">
-          <el-button size="small" link type="primary" :icon="Refresh" @click="runDryRunPreview">重新比对</el-button>
+          <el-button size="small" link type="primary" :disabled="committing" :icon="Refresh" @click="runDryRunPreview">重新比对</el-button>
           <el-button
             size="small"
             link
-            @click="stage = 'pick'; syncTableSelectionUI()"
+            :disabled="committing" @click="workflow.reset(); syncTableSelectionUI()"
           >
             调整选表
           </el-button>
         </div>
       </div>
 
+      <el-alert v-if="previewError" type="error" :title="previewError" :closable="false" show-icon />
       <template v-if="previewResult">
         <div class="summary-chips">
           <el-tag type="primary" effect="light">待变更 {{ previewResult.hasChangeCount }} 张</el-tag>
@@ -702,7 +693,7 @@ watch([subjectAreaFilter, layerFilter], () => {
       </template>
 
       <template v-else-if="stage === 'preview'">
-        <el-button v-if="!enteredViaPreselect" :icon="ArrowLeft" @click="stage = 'pick'; syncTableSelectionUI()">
+        <el-button v-if="!enteredViaPreselect" :icon="ArrowLeft" :disabled="committing" @click="workflow.reset(); syncTableSelectionUI()">
           上一步
         </el-button>
         <el-button @click="closeWizard">取消</el-button>
