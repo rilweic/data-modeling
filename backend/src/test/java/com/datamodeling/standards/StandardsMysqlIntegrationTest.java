@@ -147,4 +147,38 @@ class StandardsMysqlIntegrationTest {
         assertThatThrownBy(() -> rootAndClassService.deleteCodeSetCategory(ctx, childCat.id()))
                 .isInstanceOf(DomainException.class);
     }
+
+    @Test
+    void verifiesConfigurableWordRootCategories() {
+        RequestContext ctx = new RequestContext(997L, "cat-tester");
+
+        WordRootCategory fin = rootAndClassService.createWordRootCategory(ctx, "FINANCE", "财务专用", 60);
+        assertThat(fin.code()).isEqualTo("FINANCE");
+        assertThat(rootAndClassService.listWordRootCategories(997L))
+                .extracting(WordRootCategory::code)
+                .contains("COMMON", "FINANCE");
+
+        WordRootCategory renamed = rootAndClassService.updateWordRootCategory(ctx, fin.id(), "财税核算", 55);
+        assertThat(renamed.name()).isEqualTo("财税核算");
+        assertThat(renamed.sortOrder()).isEqualTo(55);
+
+        WordRoot wr = rootAndClassService.createWordRoot(ctx, "发票", "inv", "invoice", "FINANCE", "PUBLISHED");
+        assertThat(wr.category()).isEqualTo("FINANCE");
+
+        WordRoot moved = rootAndClassService.updateWordRootCategoryAssignment(ctx, wr.id(), "COMMON");
+        assertThat(moved.category()).isEqualTo("COMMON");
+
+        // Now FINANCE has 0 word roots, so deleting succeeds
+        rootAndClassService.deleteWordRootCategory(ctx, fin.id());
+        assertThat(rootAndClassService.listWordRootCategories(997L))
+                .extracting(WordRootCategory::code)
+                .doesNotContain("FINANCE");
+
+        // Deleting a category still in use (COMMON) must fail
+        long commonId = rootAndClassService.listWordRootCategories(997L).stream()
+                .filter(c -> "COMMON".equals(c.code()))
+                .findFirst().orElseThrow().id();
+        assertThatThrownBy(() -> rootAndClassService.deleteWordRootCategory(ctx, commonId))
+                .isInstanceOf(DomainException.class);
+    }
 }

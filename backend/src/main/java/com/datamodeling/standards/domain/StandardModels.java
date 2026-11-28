@@ -25,6 +25,14 @@ public final class StandardModels {
         }
     }
 
+    public record WordRootCategory(
+            long id,
+            long tenantId,
+            String code,
+            String name,
+            int sortOrder
+    ) {}
+
     public record CodeSetCategory(
             long id,
             long tenantId,

@@ -9,6 +9,14 @@ export interface WordRoot {
   updatedAt?: string
 }
 
+export interface WordRootCategory {
+  id: number
+  tenantId: number
+  code: string
+  name: string
+  sortOrder: number
+}
+
 export interface TranslationResult {
   enName: string
   matchedRoots: WordRoot[]
@@ -185,6 +193,15 @@ export interface ExcelImportResult {
 import { apiDownload, apiRequest as request, apiUpload } from './http'
 
 export const standardsApi = {
+  // Word Root Categories
+  listWordRootCategories: () => request<WordRootCategory[]>('/api/v1/standards/word-root-categories'),
+  createWordRootCategory: (payload: { code: string; name: string; sortOrder?: number }) =>
+    request<WordRootCategory>('/api/v1/standards/word-root-categories', { method: 'POST', body: JSON.stringify(payload) }),
+  updateWordRootCategory: (id: number, payload: { name: string; sortOrder?: number }) =>
+    request<WordRootCategory>(`/api/v1/standards/word-root-categories/${id}`, { method: 'PUT', body: JSON.stringify(payload) }),
+  deleteWordRootCategory: (id: number) =>
+    request<void>(`/api/v1/standards/word-root-categories/${id}`, { method: 'DELETE' }),
+
   // Word Roots
   listWordRoots: (keyword?: string, category?: string) => {
     const params = new URLSearchParams()
@@ -197,6 +214,8 @@ export const standardsApi = {
     request<WordRoot>('/api/v1/standards/word-roots', { method: 'POST', body: JSON.stringify(payload) }),
   updateWordRootStatus: (id: number, status: string) =>
     request<WordRoot>(`/api/v1/standards/word-roots/${id}/status`, { method: 'PATCH', body: JSON.stringify({ status }) }),
+  updateWordRootCategoryAssignment: (id: number, category: string) =>
+    request<WordRoot>(`/api/v1/standards/word-roots/${id}/category`, { method: 'PATCH', body: JSON.stringify({ category }) }),
   batchPublishWordRoots: (ids: number[]) =>
     request<BatchStandardPublishResult>('/api/v1/standards/word-roots/batch-publish', {
       method: 'POST',

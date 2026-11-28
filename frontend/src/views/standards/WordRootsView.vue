@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { Check, Plus, Promotion, Search, Upload } from '@element-plus/icons-vue'
+import { ArrowDown, Check, Delete, Edit, Plus, Promotion, Search, Setting, Upload } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { computed, onMounted, reactive, ref } from 'vue'
 import ExcelImportDrawer from '../../components/ExcelImportDrawer.vue'
@@ -9,25 +9,24 @@ import {
   type BatchStandardPublishResult,
   type TranslationResult,
   type WordRoot,
+  type WordRootCategory,
 } from '../../api/standards'
 import { usePermissions } from '../../utils/rbac'
 
-const WORD_ROOT_CATEGORIES = [
-  { value: 'COMMON', label: '通用基础', type: 'info' as const },
-  { value: 'ENTITY', label: '业务实体', type: 'primary' as const },
-  { value: 'TIME_METRIC', label: '时间与度量', type: 'success' as const },
-  { value: 'STATUS_TYPE', label: '状态与类型', type: 'warning' as const },
-  { value: 'BIZ_DOMAIN', label: '业务专用', type: 'danger' as const },
-]
-
-function categoryMeta(cat?: string) {
-  return WORD_ROOT_CATEGORIES.find((c) => c.value === (cat || 'COMMON')) ?? WORD_ROOT_CATEGORIES[0]
+const TAG_TYPES = ['info', 'primary', 'success', 'warning', 'danger'] as const
+const FIXED_TAG_TYPE: Record<string, (typeof TAG_TYPES)[number]> = {
+  COMMON: 'info',
+  ENTITY: 'primary',
+  TIME_METRIC: 'success',
+  STATUS_TYPE: 'warning',
+  BIZ_DOMAIN: 'danger',
 }
 
 const perms = usePermissions()
 const loading = ref(false)
 const batchPublishing = ref(false)
 const rows = ref<WordRoot[]>([])
+const categories = ref<WordRootCategory[]>([])
 const keyword = ref('')
 const activeCategory = ref('ALL')
 const selectedRows = ref<WordRoot[]>([])
@@ -46,10 +45,33 @@ const form = reactive({
   status: 'PUBLISHED',
 })
 
+const catDialogVisible = ref(false)
+const catSaving = ref(false)
+const editingCatId = ref<number | null>(null)
+const catForm = reactive({
+  code: '',
+  name: '',
+  sortOrder: 60,
+})
+
 const batchResultDialog = reactive({
   visible: false,
   result: null as BatchStandardPublishResult | null,
 })
+
+const categoryByCode = computed(() => {
+  const m = new Map<string, WordRootCategory>()
+  for (const c of categories.value) m.set(c.code, c)
+  return m
+})
+
+function categoryMeta(code?: string) {
+  const key = code || 'COMMON'
+  const found = categoryByCode.value.get(key)
+  const idx = categories.value.findIndex((c) => c.code === key)
+  const type = FIXED_TAG_TYPE[key] ?? TAG_TYPES[(idx >= 0 ? idx : 0) % TAG_TYPES.length]
+  return { label: found ? found.name : key, type }
+}
 
 const filteredRows = computed(() => {
   if (activeCategory.value === 'ALL') return rows.value
@@ -58,7 +80,7 @@ const filteredRows = computed(() => {
 
 const categoryCounts = computed(() => {
   const counts: Record<string, number> = { ALL: rows.value.length }
-  for (const c of WORD_ROOT_CATEGORIES) counts[c.value] = 0
+  for (const c of categories.value) counts[c.code] = 0
   for (const r of rows.value) {
     const k = r.category || 'COMMON'
     counts[k] = (counts[k] ?? 0) + 1
@@ -69,7 +91,15 @@ const categoryCounts = computed(() => {
 async function load() {
   loading.value = true
   try {
-    rows.value = await standardsApi.listWordRoots(keyword.value)
+    const [rootList, catList] = await Promise.all([
+      standardsApi.listWordRoots(keyword.value),
+      standardsApi.listWordRootCategories(),
+    ])
+    rows.value = rootList
+    categories.value = catList
+    if (activeCategory.value !== 'ALL' && !catList.some((c) => c.code === activeCategory.value)) {
+      activeCategory.value = 'ALL'
+    }
   } catch (e: any) {
     ElMessage.error(e.message)
   } finally {
@@ -77,15 +107,98 @@ async function load() {
   }
 }
 
+function defaultCategoryCode() {
+  if (activeCategory.value !== 'ALL') return activeCategory.value
+  if (categories.value.some((c) => c.code === 'COMMON')) return 'COMMON'
+  return categories.value[0]?.code ?? 'COMMON'
+}
+
 function openCreate() {
   Object.assign(form, {
     cnName: '',
     enAbbr: '',
     enFull: '',
-    category: activeCategory.value === 'ALL' ? 'COMMON' : activeCategory.value,
+    category: defaultCategoryCode(),
     status: 'PUBLISHED',
   })
   drawerVisible.value = true
+}
+
+function openCategoryManager() {
+  resetCatForm()
+  catDialogVisible.value = true
+}
+
+function resetCatForm() {
+  editingCatId.value = null
+  const maxOrder = categories.value.reduce((m, c) => Math.max(m, c.sortOrder), 0)
+  Object.assign(catForm, { code: '', name: '', sortOrder: maxOrder + 10 })
+}
+
+function startEditCategory(cat: WordRootCategory) {
+  editingCatId.value = cat.id
+  Object.assign(catForm, { code: cat.code, name: cat.name, sortOrder: cat.sortOrder })
+}
+
+async function submitCategory() {
+  if (!catForm.name.trim() || (!editingCatId.value && !catForm.code.trim())) {
+    ElMessage.warning('请填写完整的分类编码与名称')
+    return
+  }
+  catSaving.value = true
+  try {
+    if (editingCatId.value) {
+      await standardsApi.updateWordRootCategory(editingCatId.value, {
+        name: catForm.name.trim(),
+        sortOrder: catForm.sortOrder,
+      })
+      ElMessage.success('分类已更新')
+    } else {
+      await standardsApi.createWordRootCategory({
+        code: catForm.code.trim().toUpperCase(),
+        name: catForm.name.trim(),
+        sortOrder: catForm.sortOrder,
+      })
+      ElMessage.success('分类已新增')
+    }
+    resetCatForm()
+    await load()
+  } catch (e: any) {
+    ElMessage.error(e.message)
+  } finally {
+    catSaving.value = false
+  }
+}
+
+async function deleteCategory(cat: WordRootCategory) {
+  try {
+    await ElMessageBox.confirm(`确认删除词根分类「${cat.name} (${cat.code})」？`, '删除词根分类', {
+      type: 'warning',
+      confirmButtonText: '确认删除',
+      cancelButtonText: '取消',
+    })
+  } catch {
+    return
+  }
+  try {
+    await standardsApi.deleteWordRootCategory(cat.id)
+    ElMessage.success('分类已删除')
+    if (editingCatId.value === cat.id) resetCatForm()
+    await load()
+  } catch (e: any) {
+    ElMessage.error(e.message)
+  }
+}
+
+async function changeRowCategory(row: WordRoot, nextCategory: string) {
+  if (row.category === nextCategory) return
+  try {
+    await standardsApi.updateWordRootCategoryAssignment(row.id, nextCategory)
+    ElMessage.success(`词根「${row.cnName}」已调整至「${categoryMeta(nextCategory).label}」`)
+    load()
+  } catch (e: any) {
+    ElMessage.error(e.message)
+  }
 }
 
 async function handleTranslate() {
@@ -162,7 +275,7 @@ onMounted(load)
 
 <template>
   <el-card shadow="never">
-    <PageHeader title="词根库" description="维护统一中英文业务词根与轻量分类标签，支持字段中文名自动分词翻译、Excel 导入与批量发布">
+    <PageHeader title="词根库" description="维护统一中英文业务词根与可配置分类标签，支持字段中文名自动分词翻译、Excel 导入与批量发布">
       <template v-if="perms.canManageStandards.value">
         <el-button
           v-if="selectedRows.length > 0"
@@ -173,6 +286,7 @@ onMounted(load)
         >
           批量发布 ({{ selectedRows.length }})
         </el-button>
+        <el-button :icon="Setting" @click="openCategoryManager">分类管理</el-button>
         <el-button :icon="Upload" @click="importDrawerVisible = true">Excel 导入</el-button>
         <el-button type="primary" :icon="Plus" @click="openCreate">新建词根</el-button>
       </template>
@@ -208,14 +322,14 @@ onMounted(load)
           全部 <span class="cat-cnt">{{ categoryCounts.ALL }}</span>
         </button>
         <button
-          v-for="c in WORD_ROOT_CATEGORIES"
-          :key="c.value"
+          v-for="c in categories"
+          :key="c.code"
           type="button"
           class="cat-pill"
-          :class="{ active: activeCategory === c.value }"
-          @click="activeCategory = c.value"
+          :class="{ active: activeCategory === c.code }"
+          @click="activeCategory = c.code"
         >
-          {{ c.label }} <span class="cat-cnt">{{ categoryCounts[c.value] ?? 0 }}</span>
+          {{ c.name }} <span class="cat-cnt">{{ categoryCounts[c.code] ?? 0 }}</span>
         </button>
       </div>
       <el-input
@@ -235,9 +349,31 @@ onMounted(load)
         <template #default="{ row }"><code>{{ row.enAbbr }}</code></template>
       </el-table-column>
       <el-table-column prop="enFull" label="英文全称" min-width="180" />
-      <el-table-column label="词根分类" width="130">
+      <el-table-column label="词根分类" width="150">
         <template #default="{ row }">
-          <el-tag :type="categoryMeta(row.category).type" size="small" effect="light">
+          <el-dropdown
+            v-if="perms.canManageStandards.value && categories.length"
+            trigger="click"
+            @command="(cmd: string) => changeRowCategory(row, cmd)"
+          >
+            <el-tag :type="categoryMeta(row.category).type" size="small" effect="light" class="clickable-cat-tag">
+              {{ categoryMeta(row.category).label }}
+              <el-icon style="margin-left: 3px; vertical-align: -1px"><ArrowDown /></el-icon>
+            </el-tag>
+            <template #dropdown>
+              <el-dropdown-menu>
+                <el-dropdown-item
+                  v-for="c in categories"
+                  :key="c.code"
+                  :command="c.code"
+                  :disabled="c.code === row.category"
+                >
+                  {{ c.name }}
+                </el-dropdown-item>
+              </el-dropdown-menu>
+            </template>
+          </el-dropdown>
+          <el-tag v-else :type="categoryMeta(row.category).type" size="small" effect="light">
             {{ categoryMeta(row.category).label }}
           </el-tag>
         </template>
@@ -277,7 +413,7 @@ onMounted(load)
         </el-form-item>
         <el-form-item label="词根分类">
           <el-select v-model="form.category" style="width: 100%">
-            <el-option v-for="c in WORD_ROOT_CATEGORIES" :key="c.value" :label="c.label" :value="c.value" />
+            <el-option v-for="c in categories" :key="c.code" :label="`${c.name} (${c.code})`" :value="c.code" />
           </el-select>
         </el-form-item>
         <el-form-item label="初始状态">
@@ -290,6 +426,51 @@ onMounted(load)
       <template #footer>
         <el-button @click="drawerVisible = false">取消</el-button>
         <el-button type="primary" :loading="saving" @click="submit">保存</el-button>
+      </template>
+    </el-dialog>
+
+    <el-dialog v-model="catDialogVisible" title="词根分类管理" width="660px" :close-on-click-modal="false" destroy-on-close>
+      <div class="cat-form-bar">
+        <el-input
+          v-model="catForm.code"
+          placeholder="分类编码，如 FINANCE"
+          :disabled="editingCatId !== null"
+          style="width: 170px"
+        />
+        <el-input v-model="catForm.name" placeholder="分类名称，如 财务专用" style="flex: 1" />
+        <el-input-number v-model="catForm.sortOrder" :min="0" :max="9999" :step="10" controls-position="right" style="width: 110px" />
+        <el-button type="primary" :loading="catSaving" @click="submitCategory">
+          {{ editingCatId ? '保存修改' : '新增分类' }}
+        </el-button>
+        <el-button v-if="editingCatId" @click="resetCatForm">取消</el-button>
+      </div>
+
+      <el-table :data="categories" size="small" border max-height="360">
+        <el-table-column prop="sortOrder" label="排序" width="70" />
+        <el-table-column prop="code" label="分类编码" width="150">
+          <template #default="{ row }"><code>{{ row.code }}</code></template>
+        </el-table-column>
+        <el-table-column prop="name" label="分类名称" min-width="150" />
+        <el-table-column label="词根数" width="80">
+          <template #default="{ row }">{{ categoryCounts[row.code] ?? 0 }}</template>
+        </el-table-column>
+        <el-table-column label="操作" width="130" fixed="right">
+          <template #default="{ row }">
+            <el-button link type="primary" :icon="Edit" @click="startEditCategory(row)">编辑</el-button>
+            <el-tooltip
+              v-if="(categoryCounts[row.code] ?? 0) > 0"
+              content="该分类下仍有词根，请先点击表格中的分类标签调整归属后再删除"
+              placement="top"
+            >
+              <el-button link type="danger" :icon="Delete" disabled>删除</el-button>
+            </el-tooltip>
+            <el-button v-else link type="danger" :icon="Delete" @click="deleteCategory(row)">删除</el-button>
+          </template>
+        </el-table-column>
+      </el-table>
+
+      <template #footer>
+        <el-button @click="catDialogVisible = false">关闭</el-button>
       </template>
     </el-dialog>
 
@@ -411,5 +592,16 @@ onMounted(load)
 .cat-pill.active .cat-cnt {
   background: #dbeafe;
   color: #1677ff;
+}
+
+.clickable-cat-tag {
+  cursor: pointer;
+}
+
+.cat-form-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 14px;
 }
 </style>

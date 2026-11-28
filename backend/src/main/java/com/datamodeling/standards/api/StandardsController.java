@@ -49,8 +49,37 @@ public class StandardsController {
 
     public record CreateWordRootReq(@NotBlank String cnName, @NotBlank String enAbbr, @NotBlank String enFull, String category, String status) {}
     public record UpdateStatusReq(@NotBlank String status) {}
+    public record UpdateWordRootCategoryAssignmentReq(@NotBlank String category) {}
+    public record CreateWordRootCategoryReq(@NotBlank String code, @NotBlank String name, Integer sortOrder) {}
+    public record UpdateWordRootCategoryReq(@NotBlank String name, Integer sortOrder) {}
     public record TranslateReq(@NotBlank String chinesePhrase) {}
     public record BatchIdsReq(@NotNull List<Long> ids) {}
+
+    @GetMapping("/word-root-categories")
+    public List<WordRootCategory> listWordRootCategories(HttpServletRequest req) {
+        return rootAndClassService.listWordRootCategories(RequestContext.from(req).tenantId());
+    }
+
+    @PostMapping("/word-root-categories")
+    public WordRootCategory createWordRootCategory(HttpServletRequest req, @Valid @RequestBody CreateWordRootCategoryReq body) {
+        RequestContext ctx = RequestContext.from(req);
+        RoleGuard.requireAny(ctx, RoleGuard.TENANT_ADMIN, RoleGuard.STANDARD_ADMIN);
+        return rootAndClassService.createWordRootCategory(ctx, body.code(), body.name(), body.sortOrder());
+    }
+
+    @PutMapping("/word-root-categories/{id}")
+    public WordRootCategory updateWordRootCategory(HttpServletRequest req, @PathVariable long id, @Valid @RequestBody UpdateWordRootCategoryReq body) {
+        RequestContext ctx = RequestContext.from(req);
+        RoleGuard.requireAny(ctx, RoleGuard.TENANT_ADMIN, RoleGuard.STANDARD_ADMIN);
+        return rootAndClassService.updateWordRootCategory(ctx, id, body.name(), body.sortOrder());
+    }
+
+    @DeleteMapping("/word-root-categories/{id}")
+    public void deleteWordRootCategory(HttpServletRequest req, @PathVariable long id) {
+        RequestContext ctx = RequestContext.from(req);
+        RoleGuard.requireAny(ctx, RoleGuard.TENANT_ADMIN, RoleGuard.STANDARD_ADMIN);
+        rootAndClassService.deleteWordRootCategory(ctx, id);
+    }
 
     @GetMapping("/word-roots")
     public List<WordRoot> listWordRoots(HttpServletRequest req,
@@ -71,6 +100,14 @@ public class StandardsController {
         RequestContext ctx = RequestContext.from(req);
         RoleGuard.requireAny(ctx, RoleGuard.TENANT_ADMIN, RoleGuard.STANDARD_ADMIN);
         return rootAndClassService.updateWordRootStatus(ctx, id, body.status());
+    }
+
+    @PatchMapping("/word-roots/{id}/category")
+    public WordRoot updateWordRootCategoryAssignment(HttpServletRequest req, @PathVariable long id,
+                                                     @Valid @RequestBody UpdateWordRootCategoryAssignmentReq body) {
+        RequestContext ctx = RequestContext.from(req);
+        RoleGuard.requireAny(ctx, RoleGuard.TENANT_ADMIN, RoleGuard.STANDARD_ADMIN);
+        return rootAndClassService.updateWordRootCategoryAssignment(ctx, id, body.category());
     }
 
     @PostMapping("/word-roots/batch-publish")
