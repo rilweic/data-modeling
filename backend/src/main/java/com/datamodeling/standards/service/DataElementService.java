@@ -20,6 +20,7 @@ import com.datamodeling.standards.mapper.StdDataElementVersionMapper;
 import com.datamodeling.standards.model.entity.StdDataElementDraftEntity;
 import com.datamodeling.standards.model.entity.StdDataElementEntity;
 import com.datamodeling.standards.model.entity.StdDataElementVersionEntity;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -29,6 +30,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 
 import java.util.*;
 
+@Slf4j
 @Service
 public class DataElementService {
 
@@ -225,11 +227,8 @@ public class DataElementService {
     }
 
     public BatchStandardPublishResult batchPublish(RequestContext ctx, List<Long> ids) {
-        if (ids == null || ids.isEmpty()) {
-            throw new DomainException(HttpStatus.BAD_REQUEST, "请至少选择一个数据元");
-        }
-        Set<Long> uniqueIds = new LinkedHashSet<>(ids);
-        List<BatchStandardActionItem> items = new ArrayList<>();
+        List<Long> uniqueIds = BatchPublishSupport.validateAndDeduplicateIds(ids, "数据元");
+        List<BatchStandardActionItem> items = new ArrayList<>(uniqueIds.size());
         int ok = 0, skip = 0, fail = 0;
 
         for (Long id : uniqueIds) {
@@ -245,10 +244,14 @@ public class DataElementService {
                 ok++;
                 items.add(new BatchStandardActionItem(id, code, name, "SUCCEEDED",
                         "已发布不可变版本 v" + (ver != null ? ver.versionNo() : "")));
+            } catch (DomainException dex) {
+                fail++;
+                items.add(new BatchStandardActionItem(id, code, name, "FAILED", dex.getMessage()));
             } catch (Exception ex) {
+                log.error("Batch publish data element failed: tenantId={}, dataElementId={}", ctx.tenantId(), id, ex);
                 fail++;
                 items.add(new BatchStandardActionItem(id, code, name, "FAILED",
-                        ex.getMessage() != null ? ex.getMessage() : "发布失败"));
+                        BatchPublishSupport.genericFailureMessage("数据元", id)));
             }
         }
         return new BatchStandardPublishResult(uniqueIds.size(), ok, skip, fail, items);

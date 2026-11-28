@@ -1,6 +1,10 @@
 package com.datamodeling.standards.api;
 
+import com.fasterxml.jackson.annotation.JsonIgnore;
+import com.fasterxml.jackson.annotation.JsonSetter;
+import lombok.Getter;
 import lombok.RequiredArgsConstructor;
+import lombok.Setter;
 import com.datamodeling.common.GlobalExceptionHandler.DomainException;
 import com.datamodeling.common.RequestContext;
 import com.datamodeling.common.RoleGuard;
@@ -199,7 +203,27 @@ public class StandardsController {
     // ==================== Code Sets ====================
 
     public record CreateCodeSetReq(Long categoryId, @NotBlank String code, @NotBlank String name, List<CodeSetItemInput> items, String changeSummary) {}
-    public record SaveCodeSetDraftReq(Long categoryId, @NotBlank String name, List<CodeSetItemInput> items, String changeSummary, @NotNull Integer lockVersion) {}
+
+    @Getter
+    @Setter
+    public static class SaveCodeSetDraftReq {
+        private Long categoryId;
+        @JsonIgnore
+        private boolean categoryIdPresent;
+        @NotBlank
+        private String name;
+        private List<CodeSetItemInput> items;
+        private String changeSummary;
+        @NotNull
+        private Integer lockVersion;
+
+        @JsonSetter("categoryId")
+        public void setCategoryId(Long categoryId) {
+            this.categoryId = categoryId;
+            this.categoryIdPresent = true;
+        }
+    }
+
     public record DeprecateReq(String reason) {}
 
     @GetMapping("/code-sets")
@@ -223,7 +247,8 @@ public class StandardsController {
     public CodeSetDraftView saveCodeSetDraft(HttpServletRequest req, @PathVariable long id, @Valid @RequestBody SaveCodeSetDraftReq body) {
         RequestContext ctx = RequestContext.from(req);
         RoleGuard.requireAny(ctx, RoleGuard.TENANT_ADMIN, RoleGuard.STANDARD_ADMIN);
-        return codeSetService.saveDraft(ctx, id, body.categoryId(), true, body.name(), body.items(), body.changeSummary(), body.lockVersion());
+        return codeSetService.saveDraft(ctx, id, body.getCategoryId(), body.isCategoryIdPresent(),
+                body.getName(), body.getItems(), body.getChangeSummary(), body.getLockVersion());
     }
 
     @PostMapping("/code-sets/{id}/publish")

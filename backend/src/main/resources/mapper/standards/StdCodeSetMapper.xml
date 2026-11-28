@@ -21,6 +21,38 @@
         FOR UPDATE
     </select>
 
+    <select id="countByCategoryIdForShare" resultType="long">
+        SELECT COUNT(*)
+        FROM std_code_set
+        WHERE tenant_id = #{tenantId} AND category_id = #{categoryId}
+        FOR SHARE
+    </select>
+
+    <select id="listReferencingDataElements"
+            resultType="com.datamodeling.standards.mapper.StdCodeSetMapper$CodeSetReferenceRow">
+        SELECT e.id AS data_element_id,
+               e.code,
+               e.cn_name,
+               e.en_name,
+               e.latest_version,
+               e.status,
+               CASE WHEN d.code_set_id = #{codeSetId} THEN 1 ELSE 0 END AS referenced_in_draft,
+               CASE WHEN d.code_set_id = #{codeSetId} THEN d.code_set_version ELSE NULL END AS draft_code_set_version,
+               CASE WHEN v.code_set_id = #{codeSetId} THEN 1 ELSE 0 END AS referenced_in_published,
+               CASE WHEN v.code_set_id = #{codeSetId} THEN v.code_set_version ELSE NULL END AS published_code_set_version
+        FROM std_data_element e
+        LEFT JOIN std_data_element_draft d
+          ON d.tenant_id = e.tenant_id AND d.data_element_id = e.id
+        LEFT JOIN std_data_element_version v
+          ON v.tenant_id = e.tenant_id
+         AND v.data_element_id = e.id
+         AND v.version_no = e.latest_version
+         AND e.latest_version &gt; 0
+        WHERE e.tenant_id = #{tenantId}
+          AND (d.code_set_id = #{codeSetId} OR v.code_set_id = #{codeSetId})
+        ORDER BY e.code ASC
+    </select>
+
     <update id="deprecateCodeSet">
         UPDATE std_code_set
         SET status = 'DEPRECATED',

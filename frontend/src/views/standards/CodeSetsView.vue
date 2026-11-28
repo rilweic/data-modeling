@@ -1,7 +1,20 @@
 <script setup lang="ts">
-import { ArrowLeft, Check, Delete, Folder, FolderAdd, Plus, Promotion, Search, Upload } from '@element-plus/icons-vue'
+import {
+  ArrowLeft,
+  Check,
+  Delete,
+  Edit,
+  Folder,
+  FolderAdd,
+  FolderOpened,
+  Plus,
+  Promotion,
+  Search,
+  Upload,
+} from '@element-plus/icons-vue'
+import type { ElTree } from 'element-plus'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import ExcelImportDrawer from '../../components/ExcelImportDrawer.vue'
 import PageHeader from '../../components/PageHeader.vue'
@@ -17,11 +30,13 @@ import { usePermissions } from '../../utils/rbac'
 const route = useRoute()
 const router = useRouter()
 const perms = usePermissions()
+const treeRef = ref<InstanceType<typeof ElTree>>()
 const loading = ref(false)
 const batchPublishing = ref(false)
 const rows = ref<CodeSetSummary[]>([])
 const categories = ref<CodeSetCategory[]>([])
 const selectedCategory = ref<'ALL' | 'UNASSIGNED' | number>('ALL')
+const categoryKeyword = ref('')
 const keyword = ref('')
 const selectedRows = ref<CodeSetSummary[]>([])
 const mode = ref<'list' | 'form'>('list')
@@ -39,6 +54,7 @@ const form = reactive({
 })
 
 const catDialogVisible = ref(false)
+const editingCatId = ref<number | null>(null)
 const catForm = reactive({ saving: false, parentId: null as number | null, code: '', name: '', sortOrder: 10 })
 
 const batchResultDialog = reactive({
@@ -46,33 +62,44 @@ const batchResultDialog = reactive({
   result: null as BatchStandardPublishResult | null,
 })
 
-interface CatTreeNode {
-  id: number
+interface CatTreeNode extends CodeSetCategory {
   label: string
-  code: string
-  parentId: number | null
-  children?: CatTreeNode[]
+  children: CatTreeNode[]
 }
 
+watch(selectedCategory, (val) => {
+  treeRef.value?.setCurrentKey(typeof val === 'number' ? val : undefined)
+})
+
+const fullCategoryTree = computed<CatTreeNode[]>(() => {
+  const map = new Map<number, CatTreeNode>()
+  categories.value.forEach((c) => map.set(c.id, { ...c, label: c.name, children: [] }))
+  const roots: CatTreeNode[] = []
+  map.forEach((node) => {
+    if (node.parentId && map.has(node.parentId)) {
+      map.get(node.parentId)!.children.push(node)
+    } else {
+      roots.push(node)
+    }
+  })
+  return roots
+})
+
 const categoryTree = computed<CatTreeNode[]>(() => {
-  const byParent = new Map<number | null, CodeSetCategory[]>()
-  for (const c of categories.value) {
-    const list = byParent.get(c.parentId ?? null) ?? []
-    list.push(c)
-    byParent.set(c.parentId ?? null, list)
-  }
-  const build = (parentId: number | null): CatTreeNode[] =>
-    (byParent.get(parentId) ?? []).map((c) => {
-      const kids = build(c.id)
-      return {
-        id: c.id,
-        label: c.name,
-        code: c.code,
-        parentId: c.parentId,
-        ...(kids.length ? { children: kids } : {}),
+  const kw = categoryKeyword.value.trim().toLowerCase()
+  if (!kw) return fullCategoryTree.value
+  const filterNodes = (nodes: CatTreeNode[]): CatTreeNode[] => {
+    const out: CatTreeNode[] = []
+    for (const n of nodes) {
+      const matchedChildren = filterNodes(n.children)
+      const selfMatch = n.name.toLowerCase().includes(kw) || n.code.toLowerCase().includes(kw)
+      if (selfMatch || matchedChildren.length > 0) {
+        out.push({ ...n, children: matchedChildren })
       }
-    })
-  return build(null)
+    }
+    return out
+  }
+  return filterNodes(fullCategoryTree.value)
 })
 
 const categoryPathMap = computed(() => {
@@ -120,6 +147,12 @@ function countInCategory(catId: number): number {
 }
 
 const unassignedCount = computed(() => rows.value.filter((r) => r.categoryId === null).length)
+
+const currentCategoryObj = computed(() =>
+  typeof selectedCategory.value === 'number'
+    ? categories.value.find((c) => c.id === selectedCategory.value) ?? null
+    : null
+)
 
 const filteredRows = computed(() => {
   const kw = keyword.value.trim().toLowerCase()
@@ -284,6 +317,7 @@ async function handleBatchPublish() {
 }
 
 function openCreateCategory() {
+  editingCatId.value = null
   Object.assign(catForm, {
     parentId: typeof selectedCategory.value === 'number' ? selectedCategory.value : null,
     code: '',
@@ -293,20 +327,40 @@ function openCreateCategory() {
   catDialogVisible.value = true
 }
 
+function openEditCategory(node: CatTreeNode) {
+  editingCatId.value = node.id
+  Object.assign(catForm, {
+    parentId: node.parentId,
+    code: node.code,
+    name: node.name,
+    sortOrder: node.sortOrder,
+  })
+  catDialogVisible.value = true
+}
+
 async function submitCategory() {
-  if (!catForm.code.trim() || !catForm.name.trim()) {
+  if (!catForm.name.trim() || (editingCatId.value === null && !catForm.code.trim())) {
     ElMessage.warning('请填写目录编码和名称')
     return
   }
   catForm.saving = true
   try {
-    await standardsApi.createCodeSetCategory({
-      parentId: catForm.parentId,
-      code: catForm.code,
-      name: catForm.name,
-      sortOrder: catForm.sortOrder,
-    })
-    ElMessage.success('码表目录已创建')
+    if (editingCatId.value !== null) {
+      await standardsApi.updateCodeSetCategory(editingCatId.value, {
+        parentId: catForm.parentId,
+        name: catForm.name,
+        sortOrder: catForm.sortOrder,
+      })
+      ElMessage.success('码表目录已更新')
+    } else {
+      await standardsApi.createCodeSetCategory({
+        parentId: catForm.parentId,
+        code: catForm.code,
+        name: catForm.name,
+        sortOrder: catForm.sortOrder,
+      })
+      ElMessage.success('码表目录已创建')
+    }
     catDialogVisible.value = false
     load()
   } catch (e: any) {
@@ -318,7 +372,7 @@ async function submitCategory() {
 
 async function handleDeleteCategory(node: CatTreeNode) {
   try {
-    await ElMessageBox.confirm(`确认删除码表目录「${node.label}」？`, '删除目录', { type: 'warning' })
+    await ElMessageBox.confirm(`确认删除码表目录「${node.name}」？`, '删除目录', { type: 'warning' })
   } catch {
     return
   }
@@ -337,71 +391,99 @@ onMounted(load)
 
 <template>
   <div v-if="mode === 'list'" class="cs-workspace" v-loading="loading">
-    <aside class="cat-sidebar">
-      <div class="cat-head">
-        <span>码表分类目录</span>
-        <el-button
-          v-if="perms.canManageStandards.value"
-          link
-          type="primary"
+    <aside class="domain-panel">
+      <div class="domain-panel-sticky">
+        <div class="domain-panel-head">
+          <span class="domain-panel-title">码表目录</span>
+          <el-button
+            v-if="perms.canManageStandards.value"
+            link
+            type="primary"
+            size="small"
+            :icon="FolderAdd"
+            @click="openCreateCategory"
+          >
+            新建
+          </el-button>
+        </div>
+
+        <el-input
+          v-model="categoryKeyword"
           size="small"
-          :icon="FolderAdd"
-          @click="openCreateCategory"
-        >
-          新建
-        </el-button>
-      </div>
+          placeholder="搜索码表目录..."
+          :prefix-icon="Search"
+          clearable
+          class="domain-search"
+        />
 
-      <div
-        class="cat-special-item"
-        :class="{ active: selectedCategory === 'ALL' }"
-        @click="selectedCategory = 'ALL'"
-      >
-        <span>全部码表</span>
-        <span class="cat-badge">{{ rows.length }}</span>
-      </div>
-      <div
-        v-if="unassignedCount > 0"
-        class="cat-special-item"
-        :class="{ active: selectedCategory === 'UNASSIGNED' }"
-        @click="selectedCategory = 'UNASSIGNED'"
-      >
-        <span>未分类码表</span>
-        <span class="cat-badge">{{ unassignedCount }}</span>
-      </div>
-
-      <el-divider style="margin: 8px 0" />
-
-      <el-tree
-        :data="categoryTree"
-        node-key="id"
-        default-expand-all
-        :expand-on-click-node="false"
-        :current-node-key="typeof selectedCategory === 'number' ? selectedCategory : undefined"
-        highlight-current
-        @node-click="(n: CatTreeNode) => (selectedCategory = n.id)"
-      >
-        <template #default="{ data }">
-          <div class="tree-row">
-            <span class="tree-label">
-              <el-icon style="margin-right: 4px; color: #1677ff"><Folder /></el-icon>
-              {{ data.label }}
-            </span>
-            <span class="tree-right">
-              <span class="cat-badge">{{ countInCategory(data.id) }}</span>
-              <el-button
-                v-if="perms.canManageStandards.value"
-                link
-                type="danger"
-                size="small"
-                :icon="Delete"
-                class="del-cat-btn"
-                @click.stop="handleDeleteCategory(data)"
-              />
-            </span>
+        <div class="domain-quick-list">
+          <div
+            class="domain-quick-item"
+            :class="{ active: selectedCategory === 'ALL' }"
+            @click="selectedCategory = 'ALL'"
+          >
+            <span class="node-label">全部码表</span>
+            <span class="node-count">{{ rows.length }}</span>
           </div>
-        </template>
-      </el-tree>
+          <div
+            class="domain-quick-item"
+            :class="{ active: selectedCategory === 'UNASSIGNED' }"
+            @click="selectedCategory = 'UNASSIGNED'"
+          >
+            <span class="node-label">未分类码表</span>
+            <span class="node-count">{{ unassignedCount }}</span>
+          </div>
+        </div>
+
+        <div class="domain-tree-wrap">
+          <el-tree
+            ref="treeRef"
+            :data="categoryTree"
+            node-key="id"
+            default-expand-all
+            :expand-on-click-node="false"
+            :current-node-key="typeof selectedCategory === 'number' ? selectedCategory : undefined"
+            highlight-current
+            @node-click="(n: CatTreeNode) => (selectedCategory = n.id)"
+          >
+            <template #default="{ data, node }">
+              <div class="tree-node-row" :class="{ 'is-selected': selectedCategory === data.id }">
+                <span class="tree-node-left">
+                  <el-icon class="folder-ico">
+                    <component :is="node.expanded && data.children.length ? FolderOpened : Folder" />
+                  </el-icon>
+                  <span class="tree-node-name" :title="`${data.name} (${data.code})`">{{ data.name }}</span>
+                </span>
+                <span class="tree-node-right">
+                  <span v-if="perms.canManageStandards.value" class="tree-node-actions">
+                    <el-button
+                      link
+                      type="primary"
+                      size="small"
+                      :icon="Edit"
+                      class="cat-action-btn"
+                      @click.stop="openEditCategory(data)"
+                    />
+                    <el-button
+                      link
+                      type="danger"
+                      size="small"
+                      :icon="Delete"
+                      class="cat-action-btn"
+                      @click.stop="handleDeleteCategory(data)"
+                    />
+                  </span>
+                  <span class="node-count">{{ countInCategory(data.id) }}</span>
+                </span>
+              </div>
+            </template>
+          </el-tree>
+        </div>
+
+        <div class="domain-panel-foot">
+          共 {{ categories.length }} 个码表目录
+        </div>
+      </div>
     </aside>
 
     <el-card shadow="never" class="cs-main-panel">
@@ -417,17 +499,19 @@ onMounted(load)
             批量发布 ({{ selectedRows.length }})
           </el-button>
           <el-button :icon="Upload" @click="importDrawerVisible = true">Excel 导入</el-button>
-          <el-button type="primary" :icon="Plus" @click="openCreate">新建码表</el-button>
+          <el-button type="primary" :icon="Plus" @click="openCreate">
+            {{ currentCategoryObj ? `在「${currentCategoryObj.name}」新建码表` : '新建码表' }}
+          </el-button>
         </template>
       </PageHeader>
 
-      <div style="margin-bottom: 12px">
+      <div class="toolbar">
         <el-input
           v-model="keyword"
           placeholder="搜索码表编码或名称"
           :prefix-icon="Search"
           clearable
-          style="width: 260px"
+          style="width: 280px"
         />
       </div>
 
@@ -435,14 +519,14 @@ onMounted(load)
         <el-table-column v-if="perms.canManageStandards.value" type="selection" width="46" />
         <el-table-column prop="code" label="码表编码" width="180">
           <template #default="{ row }">
-            <el-button link type="primary" style="padding: 0" @click="openDetail(row)">
+            <el-button link type="primary" class="code-link" @click="openDetail(row)">
               <code>{{ row.code }}</code>
             </el-button>
           </template>
         </el-table-column>
         <el-table-column prop="name" label="码表名称" min-width="180">
           <template #default="{ row }">
-            <el-button link type="primary" style="padding: 0" @click="openDetail(row)">
+            <el-button link type="primary" class="name-link" @click="openDetail(row)">
               {{ row.name }}
             </el-button>
           </template>
@@ -477,12 +561,18 @@ onMounted(load)
         </el-table-column>
       </el-table>
 
-      <el-dialog v-model="catDialogVisible" title="新建码表分类目录" width="440px" :close-on-click-modal="false" destroy-on-close>
+      <el-dialog
+        v-model="catDialogVisible"
+        :title="editingCatId !== null ? '编辑码表目录' : '新建码表目录'"
+        width="440px"
+        :close-on-click-modal="false"
+        destroy-on-close
+      >
         <el-form label-width="88px">
           <el-form-item label="上级目录">
             <el-tree-select
               v-model="catForm.parentId"
-              :data="categoryTree"
+              :data="fullCategoryTree"
               :props="{ value: 'id', label: 'label', children: 'children' }"
               check-strictly
               clearable
@@ -491,7 +581,7 @@ onMounted(load)
             />
           </el-form-item>
           <el-form-item label="目录编码" required>
-            <el-input v-model="catForm.code" placeholder="如：BIZ_FINANCE" />
+            <el-input v-model="catForm.code" :disabled="editingCatId !== null" placeholder="如：BIZ_FINANCE" />
           </el-form-item>
           <el-form-item label="目录名称" required>
             <el-input v-model="catForm.name" placeholder="如：财务与结算码表" />
@@ -502,7 +592,9 @@ onMounted(load)
         </el-form>
         <template #footer>
           <el-button @click="catDialogVisible = false">取消</el-button>
-          <el-button type="primary" :loading="catForm.saving" @click="submitCategory">创建</el-button>
+          <el-button type="primary" :loading="catForm.saving" @click="submitCategory">
+            {{ editingCatId !== null ? '保存' : '创建' }}
+          </el-button>
         </template>
       </el-dialog>
 
@@ -553,7 +645,7 @@ onMounted(load)
       <el-form-item label="所属目录">
         <el-tree-select
           v-model="form.categoryId"
-          :data="categoryTree"
+          :data="fullCategoryTree"
           :props="{ value: 'id', label: 'label', children: 'children' }"
           check-strictly
           clearable
@@ -594,91 +686,194 @@ onMounted(load)
 <style scoped>
 .cs-workspace {
   display: flex;
-  gap: 14px;
-  align-items: flex-start;
+  gap: 16px;
+  align-items: stretch;
+  min-height: 100%;
 }
 
-.cat-sidebar {
+.domain-panel {
   flex: none;
   width: 248px;
-  background: #fff;
-  border: 1px solid var(--el-border-color-light);
+  background: #ffffff;
+  border: 1px solid #edf0f5;
   border-radius: 8px;
-  padding: 12px;
+  display: flex;
+  flex-direction: column;
 }
 
-.cat-head {
+.domain-panel-sticky {
+  position: sticky;
+  top: 0;
+  display: flex;
+  flex-direction: column;
+  height: calc(100vh - var(--app-header-height) - 34px);
+  max-height: 100%;
+  padding: 14px 12px 10px;
+  box-sizing: border-box;
+}
+
+.domain-panel-head {
+  flex: none;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  font-size: 13px;
+  padding: 0 4px 10px;
+}
+
+.domain-panel-title {
+  font-size: 14px;
   font-weight: 600;
   color: var(--el-text-color-primary);
+}
+
+.domain-search {
+  flex: none;
   margin-bottom: 10px;
 }
 
-.cat-special-item {
+.domain-quick-list {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding-bottom: 8px;
+  margin-bottom: 8px;
+  border-bottom: 1px solid #edf0f5;
+}
+
+.domain-quick-item {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 6px 10px;
+  padding: 7px 10px;
   border-radius: 6px;
   font-size: 13px;
+  color: var(--el-text-color-primary);
   cursor: pointer;
-  color: var(--el-text-color-regular);
+  transition: background 0.15s, color 0.15s;
 }
 
-.cat-special-item:hover {
+.domain-quick-item:hover {
   background: #f5f7fa;
 }
 
-.cat-special-item.active {
-  background: #eff6ff;
+.domain-quick-item.active {
+  background: #e6f4ff;
   color: #1677ff;
   font-weight: 600;
 }
 
-.cat-badge {
-  font-size: 11px;
-  padding: 0 6px;
-  border-radius: 10px;
-  background: #f0f2f5;
-  color: var(--el-text-color-secondary);
+.domain-tree-wrap {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding-right: 2px;
 }
 
-.tree-row {
+.domain-tree-wrap :deep(.el-tree-node__content) {
+  height: 34px;
+  border-radius: 6px;
+  padding-right: 8px;
+}
+
+.domain-tree-wrap :deep(.el-tree--highlight-current .el-tree-node.is-current > .el-tree-node__content) {
+  background: #e6f4ff;
+  color: #1677ff;
+  font-weight: 600;
+}
+
+.tree-node-row {
+  flex: 1;
+  min-width: 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  width: 100%;
-  padding-right: 4px;
+  gap: 6px;
   font-size: 13px;
 }
 
-.tree-label {
+.tree-node-left {
   display: inline-flex;
   align-items: center;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  gap: 6px;
+  min-width: 0;
 }
 
-.tree-right {
+.tree-node-right {
+  flex: none;
   display: inline-flex;
   align-items: center;
   gap: 4px;
 }
 
-.del-cat-btn {
+.tree-node-actions {
+  display: inline-flex;
+  align-items: center;
   opacity: 0;
-  padding: 0 2px;
+  transition: opacity 0.15s;
 }
 
-.tree-row:hover .del-cat-btn {
+.tree-node-row:hover .tree-node-actions {
   opacity: 1;
+}
+
+.cat-action-btn {
+  padding: 0 2px;
+  margin-left: 0 !important;
+}
+
+.folder-ico {
+  flex: none;
+  color: #64748b;
+}
+
+.tree-node-row.is-selected .folder-ico {
+  color: #1677ff;
+}
+
+.tree-node-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.node-count {
+  flex: none;
+  font-size: 11px;
+  padding: 0 6px;
+  line-height: 18px;
+  border-radius: 9px;
+  background: #f1f5f9;
+  color: #64748b;
+}
+
+.domain-quick-item.active .node-count,
+.tree-node-row.is-selected .node-count {
+  background: #bae0ff;
+  color: #0958d9;
+}
+
+.domain-panel-foot {
+  flex: none;
+  margin-top: 8px;
+  padding: 8px 6px 0;
+  border-top: 1px solid #f1f5f9;
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
 }
 
 .cs-main-panel {
   flex: 1;
   min-width: 0;
+}
+
+.toolbar {
+  margin-bottom: 14px;
+}
+
+.code-link,
+.name-link {
+  padding: 0;
+  font-weight: 500;
 }
 </style>

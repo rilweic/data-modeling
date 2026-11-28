@@ -22,13 +22,15 @@ const FIXED_TAG_TYPE: Record<string, (typeof TAG_TYPES)[number]> = {
   BIZ_DOMAIN: 'danger',
 }
 
+const ALL_CATEGORY = '__ALL__'
+
 const perms = usePermissions()
 const loading = ref(false)
 const batchPublishing = ref(false)
 const rows = ref<WordRoot[]>([])
 const categories = ref<WordRootCategory[]>([])
 const keyword = ref('')
-const activeCategory = ref('ALL')
+const activeCategory = ref(ALL_CATEGORY)
 const selectedRows = ref<WordRoot[]>([])
 
 const translateInput = ref('')
@@ -74,12 +76,14 @@ function categoryMeta(code?: string) {
 }
 
 const filteredRows = computed(() => {
-  if (activeCategory.value === 'ALL') return rows.value
+  if (activeCategory.value === ALL_CATEGORY) return rows.value
   return rows.value.filter((r) => (r.category || 'COMMON') === activeCategory.value)
 })
 
+const totalCount = computed(() => rows.value.length)
+
 const categoryCounts = computed(() => {
-  const counts: Record<string, number> = { ALL: rows.value.length }
+  const counts: Record<string, number> = {}
   for (const c of categories.value) counts[c.code] = 0
   for (const r of rows.value) {
     const k = r.category || 'COMMON'
@@ -97,8 +101,8 @@ async function load() {
     ])
     rows.value = rootList
     categories.value = catList
-    if (activeCategory.value !== 'ALL' && !catList.some((c) => c.code === activeCategory.value)) {
-      activeCategory.value = 'ALL'
+    if (activeCategory.value !== ALL_CATEGORY && !catList.some((c) => c.code === activeCategory.value)) {
+      activeCategory.value = ALL_CATEGORY
     }
   } catch (e: any) {
     ElMessage.error(e.message)
@@ -108,7 +112,7 @@ async function load() {
 }
 
 function defaultCategoryCode() {
-  if (activeCategory.value !== 'ALL') return activeCategory.value
+  if (activeCategory.value !== ALL_CATEGORY) return activeCategory.value
   if (categories.value.some((c) => c.code === 'COMMON')) return 'COMMON'
   return categories.value[0]?.code ?? 'COMMON'
 }
@@ -141,13 +145,13 @@ function startEditCategory(cat: WordRootCategory) {
 }
 
 async function submitCategory() {
-  if (!catForm.name.trim() || (!editingCatId.value && !catForm.code.trim())) {
+  if (!catForm.name.trim() || (editingCatId.value === null && !catForm.code.trim())) {
     ElMessage.warning('请填写完整的分类编码与名称')
     return
   }
   catSaving.value = true
   try {
-    if (editingCatId.value) {
+    if (editingCatId.value !== null) {
       await standardsApi.updateWordRootCategory(editingCatId.value, {
         name: catForm.name.trim(),
         sortOrder: catForm.sortOrder,
@@ -316,10 +320,10 @@ onMounted(load)
         <button
           type="button"
           class="cat-pill"
-          :class="{ active: activeCategory === 'ALL' }"
-          @click="activeCategory = 'ALL'"
+          :class="{ active: activeCategory === ALL_CATEGORY }"
+          @click="activeCategory = ALL_CATEGORY"
         >
-          全部 <span class="cat-cnt">{{ categoryCounts.ALL }}</span>
+          全部 <span class="cat-cnt">{{ totalCount }}</span>
         </button>
         <button
           v-for="c in categories"

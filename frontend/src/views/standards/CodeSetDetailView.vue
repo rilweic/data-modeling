@@ -94,18 +94,31 @@ function formatTime(ts?: string | null) {
   return ts ? ts.replace('T', ' ').slice(0, 16) : '-'
 }
 
+let loadSeq = 0
+
 async function load() {
-  if (!codeSetId.value || Number.isNaN(codeSetId.value)) return
+  const targetId = codeSetId.value
+  if (!targetId || Number.isNaN(targetId)) return
+  const seq = ++loadSeq
   loading.value = true
+  // Clear stale data immediately when switching to a different code set
+  if (summary.value?.id !== targetId || draft.value?.codeSetId !== targetId) {
+    summary.value = null
+    draft.value = null
+    versions.value = []
+    references.value = []
+  }
   try {
     const [allList, d, vList, refList, catList] = await Promise.all([
       standardsApi.listCodeSets(),
-      standardsApi.getCodeSetDraft(codeSetId.value),
-      standardsApi.listCodeSetVersions(codeSetId.value),
-      standardsApi.listCodeSetReferences(codeSetId.value),
+      standardsApi.getCodeSetDraft(targetId),
+      standardsApi.listCodeSetVersions(targetId),
+      standardsApi.listCodeSetReferences(targetId),
       standardsApi.listCodeSetCategories(),
     ])
-    summary.value = allList.find((c) => c.id === codeSetId.value) ?? null
+    // Discard stale out-of-order responses if user already switched to another code set
+    if (seq !== loadSeq || targetId !== codeSetId.value) return
+    summary.value = allList.find((c) => c.id === targetId) ?? null
     draft.value = d
     versions.value = vList
     references.value = refList
@@ -117,14 +130,15 @@ async function load() {
       activeTab.value = tabQ as typeof activeTab.value
     }
   } catch (e: any) {
-    ElMessage.error(e.message)
+    if (seq === loadSeq) ElMessage.error(e.message)
   } finally {
-    loading.value = false
+    if (seq === loadSeq) loading.value = false
   }
 }
 
 async function handlePublish() {
-  if (!summary.value) return
+  if (loading.value || !summary.value || summary.value.id !== codeSetId.value) return
+  const targetId = summary.value.id
   try {
     await ElMessageBox.confirm(
       `确认将码表「${draft.value?.name || summary.value.name}」发布为不可变版本 v${summary.value.latestVersion + 1}？`,
@@ -135,7 +149,7 @@ async function handlePublish() {
     return
   }
   try {
-    const ver = await standardsApi.publishCodeSet(summary.value.id)
+    const ver = await standardsApi.publishCodeSet(targetId)
     ElMessage.success(`已发布不可变版本 v${ver.versionNo}`)
     await load()
   } catch (e: any) {
@@ -256,16 +270,20 @@ onMounted(load)
             <el-table-column prop="enName" label="标准英文名" min-width="150">
               <template #default="{ row }"><code>{{ row.enName }}</code></template>
             </el-table-column>
-            <el-table-column label="绑定码表版本" width="140">
+            <el-table-column label="最新定版引用" width="180">
               <template #default="{ row }">
-                <el-tag v-if="row.boundCodeSetVersion" size="small" effect="light">v{{ row.boundCodeSetVersion }}</el-tag>
-                <span v-else>-</span>
+                <el-tag v-if="row.referencedInPublished" type="success" size="small" effect="light">
+                  数据元 v{{ row.latestVersion }} → 码表{{ row.publishedCodeSetVersion ? ` v${row.publishedCodeSetVersion}` : '' }}
+                </el-tag>
+                <span v-else style="font-size: 12px; color: var(--el-text-color-secondary)">未引用</span>
               </template>
             </el-table-column>
-            <el-table-column label="数据元最新版本" width="140">
+            <el-table-column label="当前草稿引用" width="170">
               <template #default="{ row }">
-                <el-tag v-if="row.latestVersion > 0" type="success" size="small" effect="light">v{{ row.latestVersion }}</el-tag>
-                <el-tag v-else type="info" size="small" effect="light">未发布</el-tag>
+                <el-tag v-if="row.referencedInDraft" type="warning" size="small" effect="light">
+                  草稿 → 码表{{ row.draftCodeSetVersion ? ` v${row.draftCodeSetVersion}` : '（未定版）' }}
+                </el-tag>
+                <span v-else style="font-size: 12px; color: var(--el-text-color-secondary)">已改绑 / 未引用</span>
               </template>
             </el-table-column>
           </el-table>

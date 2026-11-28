@@ -137,7 +137,34 @@ class StandardsMysqlIntegrationTest {
         List<CodeSetReferenceView> refs = codeSetService.listReferencingDataElements(998L, cs1.codeSetId());
         assertThat(refs).hasSize(1);
         assertThat(refs.get(0).code()).isEqualTo("DE_PM_STAT");
-        assertThat(refs.get(0).boundCodeSetVersion()).isEqualTo(1);
+        assertThat(refs.get(0).referencedInDraft()).isTrue();
+        assertThat(refs.get(0).draftCodeSetVersion()).isEqualTo(1);
+        assertThat(refs.get(0).referencedInPublished()).isTrue();
+        assertThat(refs.get(0).publishedCodeSetVersion()).isEqualTo(1);
+
+        // Rebind DE draft from cs1 to a new cs3 without publishing:
+        // cs1 MUST still report active published reference, and cs3 MUST report draft-only reference!
+        CodeSetDraftView cs3 = codeSetService.createCodeSet(ctx, childCat.id(), "PM_STAT_NEW", "新版项目状态",
+                List.of(new CodeSetItemInput("OPEN", "进行中", 1)), "新码表");
+        codeSetService.publish(ctx, cs3.codeSetId());
+        dataElementService.saveDraft(ctx, de1.dataElementId(),
+                new DataElementDraftCommand(null, "项目状态", "proj_stat", "STRING", 32, null, false, "OPEN",
+                        cs3.codeSetId(), 1, null, "草稿改绑新码表"),
+                de1.lockVersion());
+
+        List<CodeSetReferenceView> cs1RefsAfterRebind = codeSetService.listReferencingDataElements(998L, cs1.codeSetId());
+        assertThat(cs1RefsAfterRebind).hasSize(1);
+        assertThat(cs1RefsAfterRebind.get(0).referencedInPublished()).isTrue();
+        assertThat(cs1RefsAfterRebind.get(0).publishedCodeSetVersion()).isEqualTo(1);
+        assertThat(cs1RefsAfterRebind.get(0).referencedInDraft()).isFalse();
+        assertThat(cs1RefsAfterRebind.get(0).draftCodeSetVersion()).isNull();
+
+        List<CodeSetReferenceView> cs3RefsAfterRebind = codeSetService.listReferencingDataElements(998L, cs3.codeSetId());
+        assertThat(cs3RefsAfterRebind).hasSize(1);
+        assertThat(cs3RefsAfterRebind.get(0).referencedInPublished()).isFalse();
+        assertThat(cs3RefsAfterRebind.get(0).publishedCodeSetVersion()).isNull();
+        assertThat(cs3RefsAfterRebind.get(0).referencedInDraft()).isTrue();
+        assertThat(cs3RefsAfterRebind.get(0).draftCodeSetVersion()).isEqualTo(1);
 
         // 5. Category cycle & non-empty delete guards (executed last as DomainException marks outer @Transactional rollback-only)
         assertThatThrownBy(() -> rootAndClassService.updateCodeSetCategory(ctx, rootCat.id(), childCat.id(), "环路测试", 10))

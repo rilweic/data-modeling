@@ -92,7 +92,10 @@ public final class StandardModels {
             String cnName,
             String enName,
             int latestVersion,
-            Integer boundCodeSetVersion,
+            boolean referencedInDraft,
+            Integer draftCodeSetVersion,
+            boolean referencedInPublished,
+            Integer publishedCodeSetVersion,
             String status
     ) {}
 

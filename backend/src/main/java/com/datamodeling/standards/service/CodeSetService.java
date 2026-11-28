@@ -18,18 +18,16 @@ import com.datamodeling.standards.mapper.StdCodeSetDraftMapper;
 import com.datamodeling.standards.mapper.StdCodeSetDraftMapper.CodeSetDraftJoinRow;
 import com.datamodeling.standards.mapper.StdCodeSetItemMapper;
 import com.datamodeling.standards.mapper.StdCodeSetMapper;
+import com.datamodeling.standards.mapper.StdCodeSetMapper.CodeSetReferenceRow;
 import com.datamodeling.standards.mapper.StdCodeSetVersionMapper;
-import com.datamodeling.standards.mapper.StdDataElementDraftMapper;
-import com.datamodeling.standards.mapper.StdDataElementMapper;
 import com.datamodeling.standards.model.entity.StdCodeSetCategoryEntity;
 import com.datamodeling.standards.model.entity.StdCodeSetDraftEntity;
 import com.datamodeling.standards.model.entity.StdCodeSetEntity;
 import com.datamodeling.standards.model.entity.StdCodeSetItemEntity;
 import com.datamodeling.standards.model.entity.StdCodeSetVersionEntity;
-import com.datamodeling.standards.model.entity.StdDataElementDraftEntity;
-import com.datamodeling.standards.model.entity.StdDataElementEntity;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -38,8 +36,8 @@ import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionTemplate;
 
 import java.util.*;
-import java.util.stream.Collectors;
 
+@Slf4j
 @Service
 public class CodeSetService {
 
@@ -48,8 +46,6 @@ public class CodeSetService {
     private final StdCodeSetVersionMapper codeSetVersionMapper;
     private final StdCodeSetItemMapper codeSetItemMapper;
     private final StdCodeSetCategoryMapper codeSetCategoryMapper;
-    private final StdDataElementDraftMapper dataElementDraftMapper;
-    private final StdDataElementMapper dataElementMapper;
     private final EnvironmentService environmentService;
     private final GovernanceAndUserService governanceService;
     private final ObjectMapper objectMapper;
@@ -62,8 +58,6 @@ public class CodeSetService {
             StdCodeSetVersionMapper codeSetVersionMapper,
             StdCodeSetItemMapper codeSetItemMapper,
             StdCodeSetCategoryMapper codeSetCategoryMapper,
-            StdDataElementDraftMapper dataElementDraftMapper,
-            StdDataElementMapper dataElementMapper,
             EnvironmentService environmentService,
             GovernanceAndUserService governanceService,
             ObjectMapper objectMapper,
@@ -75,8 +69,6 @@ public class CodeSetService {
         this.codeSetVersionMapper = codeSetVersionMapper;
         this.codeSetItemMapper = codeSetItemMapper;
         this.codeSetCategoryMapper = codeSetCategoryMapper;
-        this.dataElementDraftMapper = dataElementDraftMapper;
-        this.dataElementMapper = dataElementMapper;
         this.environmentService = environmentService;
         this.governanceService = governanceService;
         this.objectMapper = objectMapper;
@@ -176,6 +168,10 @@ public class CodeSetService {
     public CodeSetDraftView saveDraft(RequestContext ctx, long codeSetId, Long categoryId, boolean updateCategory,
                                       String name, List<CodeSetItemInput> items,
                                       String changeSummary, int expectedLockVersion) {
+        // Lock target category FOR SHARE before locking code set header (consistent lock order: category -> code_set)
+        if (updateCategory) {
+            validateCategoryIfPresent(ctx.tenantId(), categoryId);
+        }
         // Coordinate on parent header row lock (same lock order as createApproval and publish)
         StdCodeSetEntity header = codeSetMapper.selectHeaderForUpdate(ctx.tenantId(), codeSetId);
         if (header == null) {
@@ -185,7 +181,6 @@ public class CodeSetService {
             throw new DomainException(HttpStatus.CONFLICT, "码表 #" + codeSetId + " 已废弃，禁止修改草稿");
         }
         if (updateCategory) {
-            validateCategoryIfPresent(ctx.tenantId(), categoryId);
             codeSetMapper.update(null, Wrappers.<StdCodeSetEntity>lambdaUpdate()
                     .set(StdCodeSetEntity::getCategoryId, categoryId)
                     .set(StdCodeSetEntity::getUpdatedBy, ctx.actorId())
@@ -208,11 +203,8 @@ public class CodeSetService {
     }
 
     public BatchStandardPublishResult batchPublish(RequestContext ctx, List<Long> ids) {
-        if (ids == null || ids.isEmpty()) {
-            throw new DomainException(HttpStatus.BAD_REQUEST, "请至少选择一个码表");
-        }
-        Set<Long> uniqueIds = new LinkedHashSet<>(ids);
-        List<BatchStandardActionItem> items = new ArrayList<>();
+        List<Long> uniqueIds = BatchPublishSupport.validateAndDeduplicateIds(ids, "码表");
+        List<BatchStandardActionItem> items = new ArrayList<>(uniqueIds.size());
         int ok = 0, skip = 0, fail = 0;
 
         for (Long id : uniqueIds) {
@@ -228,10 +220,14 @@ public class CodeSetService {
                 ok++;
                 items.add(new BatchStandardActionItem(id, code, name, "SUCCEEDED",
                         "已发布不可变版本 v" + (ver != null ? ver.versionNo() : "")));
+            } catch (DomainException dex) {
+                fail++;
+                items.add(new BatchStandardActionItem(id, code, name, "FAILED", dex.getMessage()));
             } catch (Exception ex) {
+                log.error("Batch publish code set failed: tenantId={}, codeSetId={}", ctx.tenantId(), id, ex);
                 fail++;
                 items.add(new BatchStandardActionItem(id, code, name, "FAILED",
-                        ex.getMessage() != null ? ex.getMessage() : "发布失败"));
+                        BatchPublishSupport.genericFailureMessage("码表", id)));
             }
         }
         return new BatchStandardPublishResult(uniqueIds.size(), ok, skip, fail, items);
@@ -324,35 +320,21 @@ public class CodeSetService {
     }
 
     public List<CodeSetReferenceView> listReferencingDataElements(long tenantId, long codeSetId) {
-        List<StdDataElementDraftEntity> drafts = dataElementDraftMapper.selectList(Wrappers.<StdDataElementDraftEntity>lambdaQuery()
-                .eq(StdDataElementDraftEntity::getTenantId, tenantId)
-                .eq(StdDataElementDraftEntity::getCodeSetId, codeSetId));
-        if (drafts.isEmpty()) {
-            return List.of();
-        }
-        Set<Long> deIds = drafts.stream().map(StdDataElementDraftEntity::getDataElementId).collect(Collectors.toSet());
-        Map<Long, StdDataElementEntity> headerMap = dataElementMapper.selectList(Wrappers.<StdDataElementEntity>lambdaQuery()
-                        .eq(StdDataElementEntity::getTenantId, tenantId)
-                        .in(StdDataElementEntity::getId, deIds))
-                .stream()
-                .collect(Collectors.toMap(StdDataElementEntity::getId, e -> e));
-
-        List<CodeSetReferenceView> out = new ArrayList<>();
-        for (StdDataElementDraftEntity d : drafts) {
-            StdDataElementEntity h = headerMap.get(d.getDataElementId());
-            if (h == null) continue;
-            out.add(new CodeSetReferenceView(
-                    h.getId(),
-                    h.getCode(),
-                    h.getCnName(),
-                    h.getEnName(),
-                    h.getLatestVersion() == null ? 0 : h.getLatestVersion(),
-                    d.getCodeSetVersion(),
-                    h.getStatus()
-            ));
-        }
-        out.sort(Comparator.comparing(CodeSetReferenceView::code));
-        return out;
+        List<CodeSetReferenceRow> rows = codeSetMapper.listReferencingDataElements(tenantId, codeSetId);
+        return rows.stream()
+                .map(r -> new CodeSetReferenceView(
+                        r.getDataElementId(),
+                        r.getCode(),
+                        r.getCnName(),
+                        r.getEnName(),
+                        r.getLatestVersion() == null ? 0 : r.getLatestVersion(),
+                        r.getReferencedInDraft() != null && r.getReferencedInDraft() > 0,
+                        r.getDraftCodeSetVersion(),
+                        r.getReferencedInPublished() != null && r.getReferencedInPublished() > 0,
+                        r.getPublishedCodeSetVersion(),
+                        r.getStatus()
+                ))
+                .toList();
     }
 
     public CodeSetVersionSnapshot getVersion(long tenantId, long codeSetId, int versionNo) {
@@ -393,10 +375,8 @@ public class CodeSetService {
         if (categoryId == null) {
             return;
         }
-        Long cnt = codeSetCategoryMapper.selectCount(Wrappers.<StdCodeSetCategoryEntity>lambdaQuery()
-                .eq(StdCodeSetCategoryEntity::getTenantId, tenantId)
-                .eq(StdCodeSetCategoryEntity::getId, categoryId));
-        if (cnt == null || cnt == 0L) {
+        StdCodeSetCategoryEntity cat = codeSetCategoryMapper.selectByIdForShare(tenantId, categoryId);
+        if (cat == null) {
             throw new DomainException(HttpStatus.BAD_REQUEST, "所属码表目录不存在: " + categoryId);
         }
     }

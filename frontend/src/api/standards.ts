@@ -86,7 +86,10 @@ export interface CodeSetReferenceView {
   cnName: string
   enName: string
   latestVersion: number
-  boundCodeSetVersion: number | null
+  referencedInDraft: boolean
+  draftCodeSetVersion: number | null
+  referencedInPublished: boolean
+  publishedCodeSetVersion: number | null
   status: string
 }
 
