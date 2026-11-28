@@ -5,7 +5,7 @@
 
     <select id="selectDraftWithCode"
             resultType="com.datamodeling.standards.mapper.StdCodeSetDraftMapper$CodeSetDraftJoinRow">
-        SELECT c.id, c.code, d.name, d.change_summary, d.items_json, d.lock_version
+        SELECT c.id, c.category_id, c.code, d.name, d.change_summary, d.items_json, d.lock_version
         FROM std_code_set c
         JOIN std_code_set_draft d ON d.code_set_id = c.id
         WHERE c.tenant_id = #{tenantId} AND c.id = #{codeSetId}

@@ -20,6 +20,7 @@ public interface StdCodeSetMapper extends BaseMapper<StdCodeSetEntity> {
     class CodeSetSummaryRow {
         private Long id;
         private Long tenantId;
+        private Long categoryId;
         private String code;
         private String name;
         private Integer latestVersion;

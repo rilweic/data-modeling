@@ -47,20 +47,23 @@ public class StandardsController {
 
     // ==================== Word Roots ====================
 
-    public record CreateWordRootReq(@NotBlank String cnName, @NotBlank String enAbbr, @NotBlank String enFull, String status) {}
+    public record CreateWordRootReq(@NotBlank String cnName, @NotBlank String enAbbr, @NotBlank String enFull, String category, String status) {}
     public record UpdateStatusReq(@NotBlank String status) {}
     public record TranslateReq(@NotBlank String chinesePhrase) {}
+    public record BatchIdsReq(@NotNull List<Long> ids) {}
 
     @GetMapping("/word-roots")
-    public List<WordRoot> listWordRoots(HttpServletRequest req, @RequestParam(required = false) String keyword) {
-        return rootAndClassService.listWordRoots(RequestContext.from(req).tenantId(), keyword);
+    public List<WordRoot> listWordRoots(HttpServletRequest req,
+                                        @RequestParam(required = false) String keyword,
+                                        @RequestParam(required = false) String category) {
+        return rootAndClassService.listWordRoots(RequestContext.from(req).tenantId(), keyword, category);
     }
 
     @PostMapping("/word-roots")
     public WordRoot createWordRoot(HttpServletRequest req, @Valid @RequestBody CreateWordRootReq body) {
         RequestContext ctx = RequestContext.from(req);
         RoleGuard.requireAny(ctx, RoleGuard.TENANT_ADMIN, RoleGuard.STANDARD_ADMIN);
-        return rootAndClassService.createWordRoot(ctx, body.cnName(), body.enAbbr(), body.enFull(), body.status());
+        return rootAndClassService.createWordRoot(ctx, body.cnName(), body.enAbbr(), body.enFull(), body.category(), body.status());
     }
 
     @PatchMapping("/word-roots/{id}/status")
@@ -68,6 +71,13 @@ public class StandardsController {
         RequestContext ctx = RequestContext.from(req);
         RoleGuard.requireAny(ctx, RoleGuard.TENANT_ADMIN, RoleGuard.STANDARD_ADMIN);
         return rootAndClassService.updateWordRootStatus(ctx, id, body.status());
+    }
+
+    @PostMapping("/word-roots/batch-publish")
+    public BatchStandardPublishResult batchPublishWordRoots(HttpServletRequest req, @Valid @RequestBody BatchIdsReq body) {
+        RequestContext ctx = RequestContext.from(req);
+        RoleGuard.requireAny(ctx, RoleGuard.TENANT_ADMIN, RoleGuard.STANDARD_ADMIN);
+        return rootAndClassService.batchPublishWordRoots(ctx, body.ids());
     }
 
     @PostMapping("/word-roots/translate")
@@ -118,10 +128,41 @@ public class StandardsController {
         return rootAndClassService.createClassification(ctx, body.parentId(), body.code(), body.name(), body.securityLevel());
     }
 
+    // ==================== Code Set Categories ====================
+
+    public record CreateCodeSetCategoryReq(Long parentId, @NotBlank String code, @NotBlank String name, Integer sortOrder) {}
+    public record UpdateCodeSetCategoryReq(Long parentId, @NotBlank String name, Integer sortOrder) {}
+
+    @GetMapping("/code-set-categories")
+    public List<CodeSetCategory> listCodeSetCategories(HttpServletRequest req) {
+        return rootAndClassService.listCodeSetCategories(RequestContext.from(req).tenantId());
+    }
+
+    @PostMapping("/code-set-categories")
+    public CodeSetCategory createCodeSetCategory(HttpServletRequest req, @Valid @RequestBody CreateCodeSetCategoryReq body) {
+        RequestContext ctx = RequestContext.from(req);
+        RoleGuard.requireAny(ctx, RoleGuard.TENANT_ADMIN, RoleGuard.STANDARD_ADMIN);
+        return rootAndClassService.createCodeSetCategory(ctx, body.parentId(), body.code(), body.name(), body.sortOrder());
+    }
+
+    @PutMapping("/code-set-categories/{id}")
+    public CodeSetCategory updateCodeSetCategory(HttpServletRequest req, @PathVariable long id, @Valid @RequestBody UpdateCodeSetCategoryReq body) {
+        RequestContext ctx = RequestContext.from(req);
+        RoleGuard.requireAny(ctx, RoleGuard.TENANT_ADMIN, RoleGuard.STANDARD_ADMIN);
+        return rootAndClassService.updateCodeSetCategory(ctx, id, body.parentId(), body.name(), body.sortOrder());
+    }
+
+    @DeleteMapping("/code-set-categories/{id}")
+    public void deleteCodeSetCategory(HttpServletRequest req, @PathVariable long id) {
+        RequestContext ctx = RequestContext.from(req);
+        RoleGuard.requireAny(ctx, RoleGuard.TENANT_ADMIN, RoleGuard.STANDARD_ADMIN);
+        rootAndClassService.deleteCodeSetCategory(ctx, id);
+    }
+
     // ==================== Code Sets ====================
 
-    public record CreateCodeSetReq(@NotBlank String code, @NotBlank String name, List<CodeSetItemInput> items, String changeSummary) {}
-    public record SaveCodeSetDraftReq(@NotBlank String name, List<CodeSetItemInput> items, String changeSummary, @NotNull Integer lockVersion) {}
+    public record CreateCodeSetReq(Long categoryId, @NotBlank String code, @NotBlank String name, List<CodeSetItemInput> items, String changeSummary) {}
+    public record SaveCodeSetDraftReq(Long categoryId, @NotBlank String name, List<CodeSetItemInput> items, String changeSummary, @NotNull Integer lockVersion) {}
     public record DeprecateReq(String reason) {}
 
     @GetMapping("/code-sets")
@@ -133,7 +174,7 @@ public class StandardsController {
     public CodeSetDraftView createCodeSet(HttpServletRequest req, @Valid @RequestBody CreateCodeSetReq body) {
         RequestContext ctx = RequestContext.from(req);
         RoleGuard.requireAny(ctx, RoleGuard.TENANT_ADMIN, RoleGuard.STANDARD_ADMIN);
-        return codeSetService.createCodeSet(ctx, body.code(), body.name(), body.items(), body.changeSummary());
+        return codeSetService.createCodeSet(ctx, body.categoryId(), body.code(), body.name(), body.items(), body.changeSummary());
     }
 
     @GetMapping("/code-sets/{id}/draft")
@@ -145,7 +186,7 @@ public class StandardsController {
     public CodeSetDraftView saveCodeSetDraft(HttpServletRequest req, @PathVariable long id, @Valid @RequestBody SaveCodeSetDraftReq body) {
         RequestContext ctx = RequestContext.from(req);
         RoleGuard.requireAny(ctx, RoleGuard.TENANT_ADMIN, RoleGuard.STANDARD_ADMIN);
-        return codeSetService.saveDraft(ctx, id, body.name(), body.items(), body.changeSummary(), body.lockVersion());
+        return codeSetService.saveDraft(ctx, id, body.categoryId(), true, body.name(), body.items(), body.changeSummary(), body.lockVersion());
     }
 
     @PostMapping("/code-sets/{id}/publish")
@@ -155,9 +196,21 @@ public class StandardsController {
         return codeSetService.publish(ctx, id);
     }
 
+    @PostMapping("/code-sets/batch-publish")
+    public BatchStandardPublishResult batchPublishCodeSets(HttpServletRequest req, @Valid @RequestBody BatchIdsReq body) {
+        RequestContext ctx = RequestContext.from(req);
+        RoleGuard.requireAny(ctx, RoleGuard.TENANT_ADMIN, RoleGuard.STANDARD_ADMIN);
+        return codeSetService.batchPublish(ctx, body.ids());
+    }
+
     @GetMapping("/code-sets/{id}/versions")
     public List<CodeSetVersionSnapshot> listCodeSetVersions(HttpServletRequest req, @PathVariable long id) {
         return codeSetService.listVersions(RequestContext.from(req).tenantId(), id);
+    }
+
+    @GetMapping("/code-sets/{id}/references")
+    public List<CodeSetReferenceView> listCodeSetReferences(HttpServletRequest req, @PathVariable long id) {
+        return codeSetService.listReferencingDataElements(RequestContext.from(req).tenantId(), id);
     }
 
     @PostMapping("/code-sets/{id}/deprecate")
@@ -266,6 +319,13 @@ public class StandardsController {
         RequestContext ctx = RequestContext.from(req);
         RoleGuard.requireAny(ctx, RoleGuard.TENANT_ADMIN, RoleGuard.STANDARD_ADMIN);
         return dataElementService.publish(ctx, id);
+    }
+
+    @PostMapping("/data-elements/batch-publish")
+    public BatchStandardPublishResult batchPublishDataElements(HttpServletRequest req, @Valid @RequestBody BatchIdsReq body) {
+        RequestContext ctx = RequestContext.from(req);
+        RoleGuard.requireAny(ctx, RoleGuard.TENANT_ADMIN, RoleGuard.STANDARD_ADMIN);
+        return dataElementService.batchPublish(ctx, body.ids());
     }
 
     @GetMapping("/data-elements/{id}/versions")

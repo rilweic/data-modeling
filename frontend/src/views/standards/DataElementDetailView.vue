@@ -362,7 +362,17 @@ onMounted(load)
             <el-descriptions-item label="默认可空">{{ draft.nullableDefault ? '可空' : '非空' }}</el-descriptions-item>
             <el-descriptions-item label="默认值">{{ draft.defaultValue || '-' }}</el-descriptions-item>
             <el-descriptions-item label="所属主题域">{{ subjectAreaLabel(draft.subjectAreaId) }}</el-descriptions-item>
-            <el-descriptions-item label="关联码表">{{ codeSetName(draft.codeSetId, draft.codeSetVersion) }}</el-descriptions-item>
+            <el-descriptions-item label="关联码表">
+              <el-button
+                v-if="draft.codeSetId"
+                link
+                type="primary"
+                @click="router.push(`/standards/code-sets/${draft.codeSetId}`)"
+              >
+                {{ codeSetName(draft.codeSetId, draft.codeSetVersion) }}
+              </el-button>
+              <span v-else>无</span>
+            </el-descriptions-item>
             <el-descriptions-item label="安全分类分级">{{ className(draft.classificationId) }}</el-descriptions-item>
             <el-descriptions-item label="最近变更说明" :span="3">{{ draft.changeSummary || '-' }}</el-descriptions-item>
           </el-descriptions>

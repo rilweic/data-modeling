@@ -51,6 +51,12 @@ const router = createRouter({
           meta: { title: '码表管理' },
         },
         {
+          path: 'standards/code-sets/:id',
+          name: 'CodeSetDetail',
+          component: () => import('../views/standards/CodeSetDetailView.vue'),
+          meta: { title: '码表详情', menu: '/standards/code-sets' },
+        },
+        {
           path: 'standards/classifications',
           name: 'Classifications',
           component: () => import('../views/standards/ClassificationsView.vue'),

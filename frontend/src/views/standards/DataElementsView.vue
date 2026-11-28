@@ -1,11 +1,12 @@
 <script setup lang="ts">
-import { ArrowDown, Plus, Search, Upload } from '@element-plus/icons-vue'
-import { ElMessage } from 'element-plus'
+import { ArrowDown, Check, Plus, Promotion, Search, Upload } from '@element-plus/icons-vue'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import { computed, onMounted, reactive, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { modelingApi, type SubjectAreaView } from '../../api/modeling'
 import {
   standardsApi,
+  type BatchStandardPublishResult,
   type Classification,
   type CodeSetSummary,
   type DataElementSummary,
@@ -31,6 +32,12 @@ const selectedDomain = ref<DomainSelection>('ALL')
 const importDrawerVisible = ref(false)
 const formDrawerVisible = ref(false)
 const saving = ref(false)
+const batchPublishing = ref(false)
+const selectedRows = ref<DataElementSummary[]>([])
+const batchResultDialog = reactive({
+  visible: false,
+  result: null as BatchStandardPublishResult | null,
+})
 const editingId = ref<number | null>(null)
 const form = reactive({
   code: '',
@@ -268,6 +275,35 @@ function handleMoreCommand(cmd: string, row: DataElementSummary) {
   else if (cmd === 'impact') openDetail(row, 'impact')
 }
 
+async function handleBatchPublish() {
+  if (!selectedRows.value.length) return
+  try {
+    await ElMessageBox.confirm(
+      `确认批量发布选中的 ${selectedRows.value.length} 个数据元？系统将逐个校验审批门禁与引用完整性并生成不可变快照版本。`,
+      '批量发布数据元',
+      { type: 'info', confirmButtonText: '确认批量发布', cancelButtonText: '取消' }
+    )
+  } catch {
+    return
+  }
+  batchPublishing.value = true
+  try {
+    const res = await standardsApi.batchPublishDataElements(selectedRows.value.map((r) => r.id))
+    if (res.failedCount === 0) {
+      ElMessage.success(`批量发布成功：共发布 ${res.succeededCount} 个数据元`)
+    } else {
+      batchResultDialog.result = res
+      batchResultDialog.visible = true
+    }
+    selectedRows.value = []
+    load()
+  } catch (e: any) {
+    ElMessage.error(e.message)
+  } finally {
+    batchPublishing.value = false
+  }
+}
+
 onMounted(load)
 </script>
 
@@ -285,6 +321,15 @@ onMounted(load)
     <el-card shadow="never" class="de-main-panel">
       <PageHeader :title="listHeaderTitle" :description="listHeaderDesc">
         <template v-if="perms.canManageStandards.value">
+          <el-button
+            v-if="selectedRows.length > 0"
+            type="success"
+            :icon="Promotion"
+            :loading="batchPublishing"
+            @click="handleBatchPublish"
+          >
+            批量发布 ({{ selectedRows.length }})
+          </el-button>
           <el-button :icon="Upload" @click="importDrawerVisible = true">Excel 导入</el-button>
           <el-button type="primary" :icon="Plus" @click="openCreate">
             {{ currentDomainObj ? `在「${currentDomainObj.name}」新建数据元` : '新建数据元' }}
@@ -305,7 +350,8 @@ onMounted(load)
         </div>
       </div>
 
-      <el-table :data="filteredRows">
+      <el-table :data="filteredRows" @selection-change="(val: DataElementSummary[]) => (selectedRows = val)">
+        <el-table-column v-if="perms.canManageStandards.value" type="selection" width="46" />
         <el-table-column prop="code" label="标准编码" width="165">
           <template #default="{ row }">
             <el-button link type="primary" class="code-link" @click="openDetail(row)">
@@ -455,6 +501,32 @@ onMounted(load)
         <template #footer>
           <el-button @click="formDrawerVisible = false">取消</el-button>
           <el-button type="primary" :loading="saving" @click="submitDraft">保存草稿</el-button>
+        </template>
+      </el-dialog>
+
+      <el-dialog v-model="batchResultDialog.visible" title="数据元批量发布结果" width="620px" destroy-on-close>
+        <template v-if="batchResultDialog.result">
+          <div style="display: flex; gap: 8px; margin-bottom: 12px">
+            <el-tag type="info">共处理 {{ batchResultDialog.result.totalRequested }}</el-tag>
+            <el-tag type="success">成功 {{ batchResultDialog.result.succeededCount }}</el-tag>
+            <el-tag type="warning">跳过 {{ batchResultDialog.result.skippedCount }}</el-tag>
+            <el-tag type="danger">失败 {{ batchResultDialog.result.failedCount }}</el-tag>
+          </div>
+          <el-table :data="batchResultDialog.result.items" size="small" border max-height="320">
+            <el-table-column prop="code" label="标准编码" width="150" />
+            <el-table-column prop="name" label="中文名" width="130" />
+            <el-table-column label="结果" width="84">
+              <template #default="{ row }">
+                <el-tag :type="row.outcome === 'SUCCEEDED' ? 'success' : 'danger'" size="small">
+                  {{ row.outcome === 'SUCCEEDED' ? '成功' : '失败' }}
+                </el-tag>
+              </template>
+            </el-table-column>
+            <el-table-column prop="message" label="说明" />
+          </el-table>
+        </template>
+        <template #footer>
+          <el-button type="primary" :icon="Check" @click="batchResultDialog.visible = false">知道了</el-button>
         </template>
       </el-dialog>
 

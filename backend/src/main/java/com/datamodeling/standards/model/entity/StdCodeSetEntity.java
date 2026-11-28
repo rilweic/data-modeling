@@ -14,6 +14,7 @@ public class StdCodeSetEntity {
     @TableId(type = IdType.AUTO)
     private Long id;
     private Long tenantId;
+    private Long categoryId;
     private String code;
     private String name;
     private Integer latestVersion;

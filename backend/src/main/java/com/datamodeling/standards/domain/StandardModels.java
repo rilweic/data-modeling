@@ -16,8 +16,22 @@ public final class StandardModels {
             String cnName,
             String enAbbr,
             String enFull,
+            String category,
             String status,
             LocalDateTime updatedAt
+    ) {
+        public WordRoot(long id, long tenantId, String cnName, String enAbbr, String enFull, String status, LocalDateTime updatedAt) {
+            this(id, tenantId, cnName, enAbbr, enFull, "COMMON", status, updatedAt);
+        }
+    }
+
+    public record CodeSetCategory(
+            long id,
+            long tenantId,
+            Long parentId,
+            String code,
+            String name,
+            int sortOrder
     ) {}
 
     public record TranslationResult(
@@ -44,6 +58,7 @@ public final class StandardModels {
     public record CodeSetSummary(
             long id,
             long tenantId,
+            Long categoryId,
             String code,
             String name,
             int latestVersion,
@@ -55,11 +70,38 @@ public final class StandardModels {
 
     public record CodeSetDraftView(
             long codeSetId,
+            Long categoryId,
             String code,
             String name,
             String changeSummary,
             List<CodeSetItemInput> items,
             int lockVersion
+    ) {}
+
+    public record CodeSetReferenceView(
+            long dataElementId,
+            String code,
+            String cnName,
+            String enName,
+            int latestVersion,
+            Integer boundCodeSetVersion,
+            String status
+    ) {}
+
+    public record BatchStandardActionItem(
+            long id,
+            String code,
+            String name,
+            String outcome,
+            String message
+    ) {}
+
+    public record BatchStandardPublishResult(
+            int totalRequested,
+            int succeededCount,
+            int skippedCount,
+            int failedCount,
+            List<BatchStandardActionItem> items
     ) {}
 
     public record CodeSetVersionSnapshot(

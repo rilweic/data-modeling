@@ -1,5 +1,6 @@
 package com.datamodeling.standards;
 
+import com.datamodeling.common.GlobalExceptionHandler.DomainException;
 import com.datamodeling.common.RequestContext;
 import com.datamodeling.standards.domain.StandardModels.*;
 import com.datamodeling.standards.service.CodeSetService;
@@ -14,6 +15,7 @@ import org.springframework.transaction.annotation.Transactional;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * End-to-end MySQL 8.0 + Flyway integration test.
@@ -77,5 +79,72 @@ class StandardsMysqlIntegrationTest {
         assertThat(restoredV1.cnName()).isEqualTo("订单金额");
         assertThat(restoredV1.enName()).isEqualTo("ord_amt");
         assertThat(restoredV1.lengthVal()).isEqualTo(18);
+    }
+
+    @Test
+    void verifiesCategoriesBatchPublishAndCodeSetReferences() {
+        RequestContext ctx = new RequestContext(998L, "batch-tester");
+
+        // 1. Word Root category + batch publish
+        WordRoot rDraft = rootAndClassService.createWordRoot(ctx, "冲刺", "spr", "sprint", "BIZ_DOMAIN", "DRAFT");
+        WordRoot rPub = rootAndClassService.createWordRoot(ctx, "工时", "hrs", "hours", "TIME_METRIC", "PUBLISHED");
+        WordRoot rDep = rootAndClassService.createWordRoot(ctx, "旧码", "old", "legacy", "COMMON", "DEPRECATED");
+
+        assertThat(rootAndClassService.listWordRoots(998L, null, "BIZ_DOMAIN"))
+                .extracting(WordRoot::enAbbr).containsExactly("spr");
+
+        BatchStandardPublishResult wrBatch = rootAndClassService.batchPublishWordRoots(
+                ctx, List.of(rDraft.id(), rPub.id(), rDep.id()));
+        assertThat(wrBatch.totalRequested()).isEqualTo(3);
+        assertThat(wrBatch.succeededCount()).isEqualTo(1);
+        assertThat(wrBatch.skippedCount()).isEqualTo(1);
+        assertThat(wrBatch.failedCount()).isEqualTo(1);
+
+        // 2. Code Set Category tree CRUD
+        CodeSetCategory rootCat = rootAndClassService.createCodeSetCategory(ctx, null, "BIZ_ROOT", "业务域目录", 10);
+        CodeSetCategory childCat = rootAndClassService.createCodeSetCategory(ctx, rootCat.id(), "BIZ_PM", "项目管理码表", 20);
+        assertThat(rootAndClassService.listCodeSetCategories(998L)).hasSize(2);
+
+        // 3. Code Set with category + batch publish per-item savepoint isolation
+        CodeSetDraftView cs1 = codeSetService.createCodeSet(ctx, childCat.id(), "PM_STAT", "项目状态",
+                List.of(new CodeSetItemInput("INIT", "立项中", 1), new CodeSetItemInput("DONE", "已结项", 2)), "初始");
+        CodeSetDraftView cs2 = codeSetService.createCodeSet(ctx, childCat.id(), "PM_OLD", "废弃码表",
+                List.of(new CodeSetItemInput("X", "旧值", 1)), "将废弃");
+        codeSetService.deprecate(ctx, cs2.codeSetId(), "不再使用");
+
+        BatchStandardPublishResult csBatch = codeSetService.batchPublish(ctx, List.of(cs1.codeSetId(), cs2.codeSetId()));
+        assertThat(csBatch.succeededCount()).withFailMessage("csBatch=%s", csBatch).isEqualTo(1);
+        assertThat(csBatch.failedCount()).withFailMessage("csBatch=%s", csBatch).isEqualTo(1);
+        assertThat(codeSetService.listCodeSets(998L))
+                .filteredOn(cs -> childCat.id() == (cs.categoryId() == null ? -1L : cs.categoryId()))
+                .hasSize(2);
+        assertThat(codeSetService.listVersions(998L, cs1.codeSetId())).hasSize(1);
+
+        // 4. Data Element batch publish + Code Set references
+        DataElementDraftView de1 = dataElementService.createDataElement(ctx, "DE_PM_STAT",
+                new DataElementDraftCommand(null, "项目状态", "proj_stat", "STRING", 32, null, false, "INIT",
+                        cs1.codeSetId(), 1, null, "绑定项目状态码表"));
+        DataElementDraftView de2 = dataElementService.createDataElement(ctx, "DE_PM_HRS",
+                new DataElementDraftCommand(null, "预估工时", "est_hrs", "DECIMAL", 10, 2, true, "0",
+                        null, null, null, "工时标准"));
+
+        BatchStandardPublishResult deBatch = dataElementService.batchPublish(ctx, List.of(de1.dataElementId(), de2.dataElementId(), 999999L));
+        assertThat(deBatch.succeededCount()).withFailMessage("deBatch=%s", deBatch).isEqualTo(2);
+        assertThat(deBatch.failedCount()).withFailMessage("deBatch=%s", deBatch).isEqualTo(1);
+        assertThat(dataElementService.listVersions(998L, de1.dataElementId())).hasSize(1);
+        assertThat(dataElementService.listVersions(998L, de2.dataElementId())).hasSize(1);
+
+        List<CodeSetReferenceView> refs = codeSetService.listReferencingDataElements(998L, cs1.codeSetId());
+        assertThat(refs).hasSize(1);
+        assertThat(refs.get(0).code()).isEqualTo("DE_PM_STAT");
+        assertThat(refs.get(0).boundCodeSetVersion()).isEqualTo(1);
+
+        // 5. Category cycle & non-empty delete guards (executed last as DomainException marks outer @Transactional rollback-only)
+        assertThatThrownBy(() -> rootAndClassService.updateCodeSetCategory(ctx, rootCat.id(), childCat.id(), "环路测试", 10))
+                .isInstanceOf(DomainException.class);
+        assertThatThrownBy(() -> rootAndClassService.deleteCodeSetCategory(ctx, rootCat.id()))
+                .isInstanceOf(DomainException.class);
+        assertThatThrownBy(() -> rootAndClassService.deleteCodeSetCategory(ctx, childCat.id()))
+                .isInstanceOf(DomainException.class);
     }
 }

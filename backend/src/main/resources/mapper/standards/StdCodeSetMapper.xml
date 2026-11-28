@@ -5,7 +5,7 @@
 
     <select id="listCodeSetSummaries"
             resultType="com.datamodeling.standards.mapper.StdCodeSetMapper$CodeSetSummaryRow">
-        SELECT c.id, c.tenant_id, c.code, c.name, c.latest_version, c.status, c.deprecated_at,
+        SELECT c.id, c.tenant_id, c.category_id, c.code, c.name, c.latest_version, c.status, c.deprecated_at,
                d.lock_version AS draft_lock_version
         FROM std_code_set c
         LEFT JOIN std_code_set_draft d ON d.code_set_id = c.id

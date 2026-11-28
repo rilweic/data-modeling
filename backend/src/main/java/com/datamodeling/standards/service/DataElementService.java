@@ -1,6 +1,5 @@
 package com.datamodeling.standards.service;
 
-import lombok.RequiredArgsConstructor;
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import com.datamodeling.common.AuditAndOutboxWriter;
 import com.datamodeling.common.GlobalExceptionHandler.DomainException;
@@ -9,6 +8,8 @@ import com.datamodeling.common.RoleGuard;
 import com.datamodeling.iam.service.EnvironmentService;
 import com.datamodeling.iam.service.GovernanceAndUserService;
 import com.datamodeling.modeling.service.SubjectAreaQueryService;
+import com.datamodeling.standards.domain.StandardModels.BatchStandardActionItem;
+import com.datamodeling.standards.domain.StandardModels.BatchStandardPublishResult;
 import com.datamodeling.standards.domain.StandardModels.DataElementDraftView;
 import com.datamodeling.standards.domain.StandardModels.DataElementSummary;
 import com.datamodeling.standards.domain.StandardModels.DataElementVersionSnapshot;
@@ -21,18 +22,13 @@ import com.datamodeling.standards.model.entity.StdDataElementEntity;
 import com.datamodeling.standards.model.entity.StdDataElementVersionEntity;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 
-import java.util.Collection;
-import java.util.HashMap;
-import java.util.HashSet;
-import java.util.List;
-import java.util.Locale;
-import java.util.Map;
-import java.util.Optional;
-import java.util.Set;
+import java.util.*;
 
-@RequiredArgsConstructor
 @Service
 public class DataElementService {
 
@@ -45,6 +41,32 @@ public class DataElementService {
     private final EnvironmentService environmentService;
     private final GovernanceAndUserService governanceService;
     private final AuditAndOutboxWriter auditWriter;
+    private final TransactionTemplate itemTx;
+
+    public DataElementService(
+            StdDataElementMapper dataElementMapper,
+            StdDataElementDraftMapper dataElementDraftMapper,
+            StdDataElementVersionMapper dataElementVersionMapper,
+            CodeSetService codeSetService,
+            WordRootAndClassificationService wordRootService,
+            SubjectAreaQueryService subjectAreaQueryService,
+            EnvironmentService environmentService,
+            GovernanceAndUserService governanceService,
+            AuditAndOutboxWriter auditWriter,
+            PlatformTransactionManager transactionManager
+    ) {
+        this.dataElementMapper = dataElementMapper;
+        this.dataElementDraftMapper = dataElementDraftMapper;
+        this.dataElementVersionMapper = dataElementVersionMapper;
+        this.codeSetService = codeSetService;
+        this.wordRootService = wordRootService;
+        this.subjectAreaQueryService = subjectAreaQueryService;
+        this.environmentService = environmentService;
+        this.governanceService = governanceService;
+        this.auditWriter = auditWriter;
+        this.itemTx = new TransactionTemplate(transactionManager);
+        this.itemTx.setPropagationBehavior(TransactionDefinition.PROPAGATION_NESTED);
+    }
 
     public record DataElementDraftCommand(
             Long subjectAreaId,
@@ -199,6 +221,40 @@ public class DataElementService {
      */
     @Transactional
     public DataElementVersionSnapshot publish(RequestContext ctx, long dataElementId) {
+        return publishInternal(ctx, dataElementId);
+    }
+
+    public BatchStandardPublishResult batchPublish(RequestContext ctx, List<Long> ids) {
+        if (ids == null || ids.isEmpty()) {
+            throw new DomainException(HttpStatus.BAD_REQUEST, "请至少选择一个数据元");
+        }
+        Set<Long> uniqueIds = new LinkedHashSet<>(ids);
+        List<BatchStandardActionItem> items = new ArrayList<>();
+        int ok = 0, skip = 0, fail = 0;
+
+        for (Long id : uniqueIds) {
+            StdDataElementEntity header = dataElementMapper.selectOne(Wrappers.<StdDataElementEntity>lambdaQuery()
+                    .select(StdDataElementEntity::getId, StdDataElementEntity::getCode, StdDataElementEntity::getCnName)
+                    .eq(StdDataElementEntity::getTenantId, ctx.tenantId())
+                    .eq(StdDataElementEntity::getId, id)
+                    .last("LIMIT 1"));
+            String code = header != null ? header.getCode() : ("#" + id);
+            String name = header != null ? header.getCnName() : "-";
+            try {
+                DataElementVersionSnapshot ver = itemTx.execute(tx -> publishInternal(ctx, id));
+                ok++;
+                items.add(new BatchStandardActionItem(id, code, name, "SUCCEEDED",
+                        "已发布不可变版本 v" + (ver != null ? ver.versionNo() : "")));
+            } catch (Exception ex) {
+                fail++;
+                items.add(new BatchStandardActionItem(id, code, name, "FAILED",
+                        ex.getMessage() != null ? ex.getMessage() : "发布失败"));
+            }
+        }
+        return new BatchStandardPublishResult(uniqueIds.size(), ok, skip, fail, items);
+    }
+
+    private DataElementVersionSnapshot publishInternal(RequestContext ctx, long dataElementId) {
         // Lock parent row FIRST before reading draft & approval to prevent TOCTOU race with saveDraft/createApproval
         StdDataElementEntity header = dataElementMapper.selectHeaderForUpdate(ctx.tenantId(), dataElementId);
         if (header == null) {

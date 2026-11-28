@@ -20,6 +20,7 @@ public interface StdCodeSetDraftMapper extends BaseMapper<StdCodeSetDraftEntity>
     @Data
     class CodeSetDraftJoinRow {
         private Long id;
+        private Long categoryId;
         private String code;
         private String name;
         private String changeSummary;

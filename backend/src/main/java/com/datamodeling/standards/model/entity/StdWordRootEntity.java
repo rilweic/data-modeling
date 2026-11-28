@@ -17,6 +17,7 @@ public class StdWordRootEntity {
     private String cnName;
     private String enAbbr;
     private String enFull;
+    private String category;
     private String status;
     private String createdBy;
     private LocalDateTime createdAt;

@@ -4,6 +4,7 @@ export interface WordRoot {
   cnName: string
   enAbbr: string
   enFull: string
+  category: string
   status: string
   updatedAt?: string
 }
@@ -23,6 +24,15 @@ export interface Classification {
   securityLevel: number
 }
 
+export interface CodeSetCategory {
+  id: number
+  tenantId: number
+  parentId: number | null
+  code: string
+  name: string
+  sortOrder: number
+}
+
 export interface CodeSetItemInput {
   itemCode: string
   itemLabel: string
@@ -31,6 +41,7 @@ export interface CodeSetItemInput {
 
 export interface CodeSetSummary {
   id: number
+  categoryId: number | null
   code: string
   name: string
   latestVersion: number
@@ -41,6 +52,7 @@ export interface CodeSetSummary {
 
 export interface CodeSetDraftView {
   codeSetId: number
+  categoryId: number | null
   code: string
   name: string
   changeSummary: string | null
@@ -58,6 +70,32 @@ export interface CodeSetVersionSnapshot {
   publishedBy: string
   publishedAt: string
   items: CodeSetItemInput[]
+}
+
+export interface CodeSetReferenceView {
+  dataElementId: number
+  code: string
+  cnName: string
+  enName: string
+  latestVersion: number
+  boundCodeSetVersion: number | null
+  status: string
+}
+
+export interface BatchStandardActionItem {
+  id: number
+  code: string
+  name: string
+  outcome: 'SUCCEEDED' | 'SKIPPED' | 'FAILED' | string
+  message: string
+}
+
+export interface BatchStandardPublishResult {
+  totalRequested: number
+  succeededCount: number
+  skippedCount: number
+  failedCount: number
+  items: BatchStandardActionItem[]
 }
 
 export interface DataElementSummary {
@@ -148,10 +186,22 @@ import { apiDownload, apiRequest as request, apiUpload } from './http'
 
 export const standardsApi = {
   // Word Roots
-  listWordRoots: (keyword?: string) =>
-    request<WordRoot[]>(`/api/v1/standards/word-roots${keyword ? `?keyword=${encodeURIComponent(keyword)}` : ''}`),
-  createWordRoot: (payload: { cnName: string; enAbbr: string; enFull: string; status?: string }) =>
+  listWordRoots: (keyword?: string, category?: string) => {
+    const params = new URLSearchParams()
+    if (keyword) params.set('keyword', keyword)
+    if (category && category !== 'ALL') params.set('category', category)
+    const qs = params.toString()
+    return request<WordRoot[]>(`/api/v1/standards/word-roots${qs ? `?${qs}` : ''}`)
+  },
+  createWordRoot: (payload: { cnName: string; enAbbr: string; enFull: string; category?: string; status?: string }) =>
     request<WordRoot>('/api/v1/standards/word-roots', { method: 'POST', body: JSON.stringify(payload) }),
+  updateWordRootStatus: (id: number, status: string) =>
+    request<WordRoot>(`/api/v1/standards/word-roots/${id}/status`, { method: 'PATCH', body: JSON.stringify({ status }) }),
+  batchPublishWordRoots: (ids: number[]) =>
+    request<BatchStandardPublishResult>('/api/v1/standards/word-roots/batch-publish', {
+      method: 'POST',
+      body: JSON.stringify({ ids }),
+    }),
   translatePhrase: (chinesePhrase: string) =>
     request<TranslationResult>('/api/v1/standards/word-roots/translate', {
       method: 'POST',
@@ -173,17 +223,33 @@ export const standardsApi = {
   createClassification: (payload: { parentId?: number | null; code: string; name: string; securityLevel: number }) =>
     request<Classification>('/api/v1/standards/classifications', { method: 'POST', body: JSON.stringify(payload) }),
 
+  // Code Set Categories
+  listCodeSetCategories: () => request<CodeSetCategory[]>('/api/v1/standards/code-set-categories'),
+  createCodeSetCategory: (payload: { parentId?: number | null; code: string; name: string; sortOrder?: number }) =>
+    request<CodeSetCategory>('/api/v1/standards/code-set-categories', { method: 'POST', body: JSON.stringify(payload) }),
+  updateCodeSetCategory: (id: number, payload: { parentId?: number | null; name: string; sortOrder?: number }) =>
+    request<CodeSetCategory>(`/api/v1/standards/code-set-categories/${id}`, { method: 'PUT', body: JSON.stringify(payload) }),
+  deleteCodeSetCategory: (id: number) =>
+    request<void>(`/api/v1/standards/code-set-categories/${id}`, { method: 'DELETE' }),
+
   // Code Sets
   listCodeSets: () => request<CodeSetSummary[]>('/api/v1/standards/code-sets'),
-  createCodeSet: (payload: { code: string; name: string; items: CodeSetItemInput[]; changeSummary?: string }) =>
+  createCodeSet: (payload: { categoryId?: number | null; code: string; name: string; items: CodeSetItemInput[]; changeSummary?: string }) =>
     request<CodeSetDraftView>('/api/v1/standards/code-sets', { method: 'POST', body: JSON.stringify(payload) }),
   getCodeSetDraft: (id: number) => request<CodeSetDraftView>(`/api/v1/standards/code-sets/${id}/draft`),
-  saveCodeSetDraft: (id: number, payload: { name: string; items: CodeSetItemInput[]; changeSummary?: string; lockVersion: number }) =>
+  saveCodeSetDraft: (id: number, payload: { categoryId?: number | null; name: string; items: CodeSetItemInput[]; changeSummary?: string; lockVersion: number }) =>
     request<CodeSetDraftView>(`/api/v1/standards/code-sets/${id}/draft`, { method: 'PUT', body: JSON.stringify(payload) }),
   publishCodeSet: (id: number) =>
     request<CodeSetVersionSnapshot>(`/api/v1/standards/code-sets/${id}/publish`, { method: 'POST' }),
+  batchPublishCodeSets: (ids: number[]) =>
+    request<BatchStandardPublishResult>('/api/v1/standards/code-sets/batch-publish', {
+      method: 'POST',
+      body: JSON.stringify({ ids }),
+    }),
   listCodeSetVersions: (id: number) =>
     request<CodeSetVersionSnapshot[]>(`/api/v1/standards/code-sets/${id}/versions`),
+  listCodeSetReferences: (id: number) =>
+    request<CodeSetReferenceView[]>(`/api/v1/standards/code-sets/${id}/references`),
   downloadCodeSetTemplate: () =>
     apiDownload('/api/v1/standards/code-sets/import-template', 'code-sets-import-template.xlsx'),
   importCodeSets: (file: File, conflictStrategy: 'SKIP' | 'OVERWRITE' = 'SKIP', autoPublish = false) => {
@@ -205,6 +271,11 @@ export const standardsApi = {
     request<DataElementDraftView>(`/api/v1/standards/data-elements/${id}/draft`, { method: 'PUT', body: JSON.stringify(payload) }),
   publishDataElement: (id: number) =>
     request<DataElementVersionSnapshot>(`/api/v1/standards/data-elements/${id}/publish`, { method: 'POST' }),
+  batchPublishDataElements: (ids: number[]) =>
+    request<BatchStandardPublishResult>('/api/v1/standards/data-elements/batch-publish', {
+      method: 'POST',
+      body: JSON.stringify({ ids }),
+    }),
   listDataElementVersions: (id: number) =>
     request<DataElementVersionSnapshot[]>(`/api/v1/standards/data-elements/${id}/versions`),
   analyzeDataElementImpact: (id: number) =>
