@@ -26,11 +26,22 @@ class WordRootTranslatorTest {
 
         TranslationResult fullMatch = translator.translate("交易订单创建时间", roots);
         assertThat(fullMatch.enName()).isEqualTo("trd_ord_create_time");
+        assertThat(fullMatch.enFullName()).isEqualTo("trade_order_create_time");
         assertThat(fullMatch.unmatchedSegments()).isEmpty();
         assertThat(fullMatch.matchedRoots()).hasSize(3);
 
         TranslationResult partial = translator.translate("交易未知订单废弃词", roots);
         assertThat(partial.enName()).isEqualTo("trd_ord");
         assertThat(partial.unmatchedSegments()).containsExactly("未知", "废弃词");
+        assertThat(partial.segments()).hasSize(4);
+        assertThat(partial.segments().get(0).text()).isEqualTo("交易");
+        assertThat(partial.segments().get(0).matched()).isTrue();
+        assertThat(partial.segments().get(0).enAbbr()).isEqualTo("trd");
+        assertThat(partial.segments().get(1).text()).isEqualTo("未知");
+        assertThat(partial.segments().get(1).matched()).isFalse();
+        assertThat(partial.segments().get(2).text()).isEqualTo("订单");
+        assertThat(partial.segments().get(2).matched()).isTrue();
+        assertThat(partial.segments().get(3).text()).isEqualTo("废弃词");
+        assertThat(partial.segments().get(3).matched()).isFalse();
     }
 }

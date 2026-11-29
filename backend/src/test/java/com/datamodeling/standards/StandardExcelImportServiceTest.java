@@ -63,8 +63,8 @@ class StandardExcelImportServiceTest {
     void importWordRootsSupportsCreateSkipOverwriteAndRowValidation() throws Exception {
         byte[] workbook = buildWorkbook(List.of(
                 List.of("中文词根*", "英文简称*", "英文全称*", "状态"),
-                List.of("优惠券", "cpn_test", "coupon", "已发布"),
-                List.of("渠道", "chn_test", "channel", "DRAFT"),
+                List.of("测试优惠券", "cpn_test", "test_coupon_xls", "已发布"),
+                List.of("测试渠道", "chn_test", "test_channel_xls", "DRAFT"),
                 List.of("重复简称", "cpn_test", "dup_coupon", "PUBLISHED"),
                 List.of("非法简称", "123bad", "invalid", "PUBLISHED"),
                 List.of("", "missing_cn", "missing", "PUBLISHED")
@@ -78,34 +78,34 @@ class StandardExcelImportServiceTest {
         assertThat(r1.failedCount()).isEqualTo(3);
 
         WordRoot cpn = wordRootService.findWordRootByAbbr(1L, "cpn_test").orElseThrow();
-        assertThat(cpn.cnName()).isEqualTo("优惠券");
+        assertThat(cpn.cnName()).isEqualTo("测试优惠券");
         assertThat(cpn.status()).isEqualTo("PUBLISHED");
 
         // Re-import with SKIP -> skips existing
         byte[] workbook2 = buildWorkbook(List.of(
                 List.of("中文词根", "英文简称", "英文全称", "状态"),
-                List.of("优惠券新版", "cpn_test", "coupon_v2", "PUBLISHED")
+                List.of("测试优惠券新版", "cpn_test", "test_coupon_xls_v2", "PUBLISHED")
         ));
         ExcelImportResult rSkip = excelImportService.importWordRoots(adminCtx, new ByteArrayInputStream(workbook2), "SKIP");
         assertThat(rSkip.skippedCount()).isEqualTo(1);
-        assertThat(wordRootService.findWordRootByAbbr(1L, "cpn_test").orElseThrow().cnName()).isEqualTo("优惠券");
+        assertThat(wordRootService.findWordRootByAbbr(1L, "cpn_test").orElseThrow().cnName()).isEqualTo("测试优惠券");
 
         // Re-import with OVERWRITE -> updates existing
         ExcelImportResult rOver = excelImportService.importWordRoots(adminCtx, new ByteArrayInputStream(workbook2), "OVERWRITE");
         assertThat(rOver.updatedCount()).isEqualTo(1);
-        assertThat(wordRootService.findWordRootByAbbr(1L, "cpn_test").orElseThrow().cnName()).isEqualTo("优惠券新版");
+        assertThat(wordRootService.findWordRootByAbbr(1L, "cpn_test").orElseThrow().cnName()).isEqualTo("测试优惠券新版");
     }
 
     @Test
     void importDataElementsSupportsReferenceResolutionAutoTranslateAndAutoPublish() throws Exception {
         // Seed word roots for auto-translation test
         wordRootService.createWordRoot(adminCtx, "测试券", "t_cpn", "test_coupon", "PUBLISHED");
-        wordRootService.createWordRoot(adminCtx, "编号", "t_no", "test_number", "PUBLISHED");
+        wordRootService.createWordRoot(adminCtx, "券号", "t_no", "test_number", "PUBLISHED");
 
         byte[] workbook = buildWorkbook(List.of(
                 List.of("标准编码*", "中文名*", "标准英文名", "逻辑类型*", "长度/精度", "小数位", "默认可空", "默认值", "主题域编码", "安全分类编码", "码表编码", "变更说明"),
                 // Auto-translate enName from word roots + valid DECIMAL
-                List.of("DE_XLS_COUPON_NO", "测试券编号", "", "STRING", "64", "", "否", "", "", "", "", "导入单测"),
+                List.of("DE_XLS_COUPON_NO", "测试券券号", "", "STRING", "64", "", "否", "", "", "", "", "导入单测"),
                 // Valid DECIMAL with precision & scale
                 List.of("DE_XLS_FEE", "手续费", "xls_fee", "DECIMAL", "18", "4", "是", "0.0000", "", "", "", "初始导入"),
                 // Invalid DECIMAL scale > precision
@@ -121,7 +121,7 @@ class StandardExcelImportServiceTest {
 
         Long couponId = dataElementService.findIdByCode(1L, "DE_XLS_COUPON_NO").orElseThrow();
         DataElementDraftView draft = dataElementService.getDraft(1L, couponId);
-        assertThat(draft.enName()).isEqualTo("t_cpn_t_no");
+        assertThat(draft.enName()).isEqualTo("test_coupon_test_number");
         assertThat(draft.nullableDefault()).isFalse();
         assertThat(dataElementService.listVersions(1L, couponId)).hasSize(1);
 

@@ -9,6 +9,16 @@ export interface WordRoot {
   updatedAt?: string
 }
 
+export interface WordRootPageResult {
+  items: WordRoot[]
+  total: number
+  page: number
+  size: number
+  filteredTotal: number
+  filteredCategoryCounts: Record<string, number>
+  totalCategoryCounts: Record<string, number>
+}
+
 export interface WordRootCategory {
   id: number
   tenantId: number
@@ -17,10 +27,20 @@ export interface WordRootCategory {
   sortOrder: number
 }
 
+export interface TranslationSegment {
+  text: string
+  matched: boolean
+  enAbbr: string | null
+  enFull: string | null
+  wordRootId: number | null
+}
+
 export interface TranslationResult {
   enName: string
+  enFullName: string
   matchedRoots: WordRoot[]
   unmatchedSegments: string[]
+  segments: TranslationSegment[]
 }
 
 export interface Classification {
@@ -121,6 +141,10 @@ export interface DataElementSummary {
   hasDraft: boolean
   draftLockVersion: number | null
   draftModified: boolean
+  logicalType?: string | null
+  lengthVal?: number | null
+  scaleVal?: number | null
+  nullableDefault?: boolean | null
 }
 
 export interface DataElementDraftView {
@@ -202,19 +226,40 @@ export const standardsApi = {
     request<WordRootCategory>('/api/v1/standards/word-root-categories', { method: 'POST', body: JSON.stringify(payload) }),
   updateWordRootCategory: (id: number, payload: { name: string; sortOrder?: number }) =>
     request<WordRootCategory>(`/api/v1/standards/word-root-categories/${id}`, { method: 'PUT', body: JSON.stringify(payload) }),
-  deleteWordRootCategory: (id: number) =>
-    request<void>(`/api/v1/standards/word-root-categories/${id}`, { method: 'DELETE' }),
+  deleteWordRootCategory: (id: number, reassignTo?: string) => {
+    const query = reassignTo ? `?reassignTo=${encodeURIComponent(reassignTo)}` : ''
+    return request<void>(`/api/v1/standards/word-root-categories/${id}${query}`, { method: 'DELETE' })
+  },
+  initializeWordRootCategories: () =>
+    request<WordRootCategory[]>('/api/v1/standards/word-root-categories/defaults', { method: 'POST' }),
+  reorderWordRootCategories: (ids: number[]) =>
+    request<void>('/api/v1/standards/word-root-categories/order', { method: 'PUT', body: JSON.stringify({ ids }) }),
 
   // Word Roots
-  listWordRoots: (keyword?: string, category?: string) => {
+  listWordRoots: (keyword?: string, category?: string, status?: string) => {
     const params = new URLSearchParams()
     if (keyword) params.set('keyword', keyword)
     if (category && category !== 'ALL') params.set('category', category)
+    if (status && status !== 'ALL') params.set('status', status)
     const qs = params.toString()
     return request<WordRoot[]>(`/api/v1/standards/word-roots${qs ? `?${qs}` : ''}`)
   },
+  pageWordRoots: (opts: { keyword?: string; category?: string; status?: string; page?: number; size?: number }) => {
+    const params = new URLSearchParams()
+    if (opts.keyword) params.set('keyword', opts.keyword)
+    if (opts.category && opts.category !== 'ALL') params.set('category', opts.category)
+    if (opts.status && opts.status !== 'ALL') params.set('status', opts.status)
+    if (opts.page != null) params.set('page', String(opts.page))
+    if (opts.size != null) params.set('size', String(opts.size))
+    const qs = params.toString()
+    return request<WordRootPageResult>(`/api/v1/standards/word-roots/page${qs ? `?${qs}` : ''}`)
+  },
   createWordRoot: (payload: { cnName: string; enAbbr: string; enFull: string; category?: string; status?: string }) =>
     request<WordRoot>('/api/v1/standards/word-roots', { method: 'POST', body: JSON.stringify(payload) }),
+  updateWordRoot: (id: number, payload: { cnName: string; enAbbr?: string; enFull: string; category?: string }) =>
+    request<WordRoot>(`/api/v1/standards/word-roots/${id}`, { method: 'PUT', body: JSON.stringify(payload) }),
+  deleteWordRoot: (id: number) =>
+    request<void>(`/api/v1/standards/word-roots/${id}`, { method: 'DELETE' }),
   updateWordRootStatus: (id: number, status: string) =>
     request<WordRoot>(`/api/v1/standards/word-roots/${id}/status`, { method: 'PATCH', body: JSON.stringify({ status }) }),
   updateWordRootCategoryAssignment: (id: number, category: string) =>

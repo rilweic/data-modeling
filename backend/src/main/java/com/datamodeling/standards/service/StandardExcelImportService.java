@@ -345,6 +345,8 @@ public class StandardExcelImportService {
             int skipped = 0;
             List<ExcelImportError> errors = new ArrayList<>();
             Set<String> seenAbbrs = new HashSet<>();
+            Set<String> seenCnNames = new HashSet<>();
+            Set<String> seenEnFulls = new HashSet<>();
 
             int lastRow = sheet.getLastRowNum();
             for (int r = headerRow.getRowNum() + 1; r <= lastRow; r++) {
@@ -383,6 +385,14 @@ public class StandardExcelImportService {
                 }
                 if (!seenAbbrs.add(enAbbr)) {
                     errors.add(new ExcelImportError(excelRowNo, enAbbr, "Excel 文件内存在重复的英文简称"));
+                    continue;
+                }
+                if (!seenCnNames.add(cnName.toLowerCase(Locale.ROOT))) {
+                    errors.add(new ExcelImportError(excelRowNo, enAbbr, "Excel 文件内存在重复的中文词根：" + cnName));
+                    continue;
+                }
+                if (!seenEnFulls.add(enFull.toLowerCase(Locale.ROOT))) {
+                    errors.add(new ExcelImportError(excelRowNo, enAbbr, "Excel 文件内存在重复的英文全称：" + enFull));
                     continue;
                 }
 
@@ -487,6 +497,8 @@ public class StandardExcelImportService {
             int skipped = 0;
             List<ExcelImportError> errors = new ArrayList<>();
             Set<String> seenCodes = new HashSet<>();
+            Set<String> seenDeCnNames = new HashSet<>();
+            Set<String> seenDeEnNames = new HashSet<>();
 
             int lastRow = sheet.getLastRowNum();
             for (int r = headerRow.getRowNum() + 1; r <= lastRow; r++) {
@@ -527,11 +539,12 @@ public class StandardExcelImportService {
                     continue;
                 }
 
-                // Auto-translate enName via Word Roots if left blank
+                // Auto-translate enName via Word Roots if left blank (prefer full name for Data Elements)
                 if (enName.isEmpty()) {
                     TranslationResult tr = wordRootService.translatePhrase(ctx.tenantId(), cnName);
-                    if (tr.enName() != null && !tr.enName().isBlank() && tr.unmatchedSegments().isEmpty()) {
-                        enName = tr.enName();
+                    String preferred = (tr.enFullName() != null && !tr.enFullName().isBlank()) ? tr.enFullName() : tr.enName();
+                    if (preferred != null && !preferred.isBlank() && tr.unmatchedSegments().isEmpty()) {
+                        enName = preferred;
                     } else {
                         errors.add(new ExcelImportError(excelRowNo, code,
                                 "标准英文名为空且词根库未能完整翻译「" + cnName + "」，请手动填写标准英文名"));
@@ -540,6 +553,14 @@ public class StandardExcelImportService {
                 }
                 if (enName.length() > 128 || !IDENTIFIER_PATTERN.matcher(enName).matches()) {
                     errors.add(new ExcelImportError(excelRowNo, code, "标准英文名格式无效：" + enName + "（需字母开头，仅含字母/数字/下划线）"));
+                    continue;
+                }
+                if (!seenDeCnNames.add(cnName.toLowerCase(Locale.ROOT))) {
+                    errors.add(new ExcelImportError(excelRowNo, code, "Excel 文件内存在重复的中文名：" + cnName));
+                    continue;
+                }
+                if (!seenDeEnNames.add(enName.toLowerCase(Locale.ROOT))) {
+                    errors.add(new ExcelImportError(excelRowNo, code, "Excel 文件内存在重复的标准英文名：" + enName));
                     continue;
                 }
 

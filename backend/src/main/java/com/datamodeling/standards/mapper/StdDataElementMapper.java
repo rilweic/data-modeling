@@ -28,5 +28,9 @@ public interface StdDataElementMapper extends BaseMapper<StdDataElementEntity> {
         private String status;
         private Integer draftLockVersion;
         private Integer draftModified;
+        private String logicalType;
+        private Integer lengthVal;
+        private Integer scaleVal;
+        private Boolean nullableDefault;
     }
 }

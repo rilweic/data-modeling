@@ -2,6 +2,7 @@ package com.datamodeling.standards.domain;
 
 import java.time.LocalDateTime;
 import java.util.List;
+import java.util.Map;
 
 /**
  * Domain DTOs & Snapshots for the Data Standards module.
@@ -25,6 +26,16 @@ public final class StandardModels {
         }
     }
 
+    public record WordRootPageResult(
+            List<WordRoot> items,
+            long total,
+            int page,
+            int size,
+            long filteredTotal,
+            Map<String, Long> filteredCategoryCounts,
+            Map<String, Long> totalCategoryCounts
+    ) {}
+
     public record WordRootCategory(
             long id,
             long tenantId,
@@ -42,11 +53,25 @@ public final class StandardModels {
             int sortOrder
     ) {}
 
+    public record TranslationSegment(
+            String text,
+            boolean matched,
+            String enAbbr,
+            String enFull,
+            Long wordRootId
+    ) {}
+
     public record TranslationResult(
             String enName,
+            String enFullName,
             List<WordRoot> matchedRoots,
-            List<String> unmatchedSegments
-    ) {}
+            List<String> unmatchedSegments,
+            List<TranslationSegment> segments
+    ) {
+        public TranslationResult(String enName, List<WordRoot> matchedRoots, List<String> unmatchedSegments) {
+            this(enName, enName, matchedRoots, unmatchedSegments, List.of());
+        }
+    }
 
     public record Classification(
             long id,
@@ -142,7 +167,11 @@ public final class StandardModels {
             String status,
             boolean hasDraft,
             Integer draftLockVersion,
-            boolean draftModified
+            boolean draftModified,
+            String logicalType,
+            Integer lengthVal,
+            Integer scaleVal,
+            Boolean nullableDefault
     ) {}
 
     public record DataElementDraftView(

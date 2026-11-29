@@ -7,6 +7,7 @@ import com.datamodeling.standards.service.CodeSetService;
 import com.datamodeling.standards.service.DataElementService;
 import com.datamodeling.standards.service.DataElementService.DataElementDraftCommand;
 import com.datamodeling.standards.service.WordRootAndClassificationService;
+import com.datamodeling.standards.service.WordRootCategoryService;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -27,6 +28,9 @@ class StandardsMysqlIntegrationTest {
 
     @Autowired
     private WordRootAndClassificationService rootAndClassService;
+
+    @Autowired
+    private WordRootCategoryService wordRootCategoryService;
 
     @Autowired
     private CodeSetService codeSetService;
@@ -179,13 +183,14 @@ class StandardsMysqlIntegrationTest {
     void verifiesConfigurableWordRootCategories() {
         RequestContext ctx = new RequestContext(997L, "cat-tester");
 
-        WordRootCategory fin = rootAndClassService.createWordRootCategory(ctx, "FINANCE", "财务专用", 60);
+        wordRootCategoryService.initializeDefaults(ctx);
+        WordRootCategory fin = wordRootCategoryService.create(ctx, "FINANCE", "财务专用", 60);
         assertThat(fin.code()).isEqualTo("FINANCE");
-        assertThat(rootAndClassService.listWordRootCategories(997L))
+        assertThat(wordRootCategoryService.list(997L))
                 .extracting(WordRootCategory::code)
                 .contains("COMMON", "FINANCE");
 
-        WordRootCategory renamed = rootAndClassService.updateWordRootCategory(ctx, fin.id(), "财税核算", 55);
+        WordRootCategory renamed = wordRootCategoryService.update(ctx, fin.id(), "财税核算", 55);
         assertThat(renamed.name()).isEqualTo("财税核算");
         assertThat(renamed.sortOrder()).isEqualTo(55);
 
@@ -196,16 +201,16 @@ class StandardsMysqlIntegrationTest {
         assertThat(moved.category()).isEqualTo("COMMON");
 
         // Now FINANCE has 0 word roots, so deleting succeeds
-        rootAndClassService.deleteWordRootCategory(ctx, fin.id());
-        assertThat(rootAndClassService.listWordRootCategories(997L))
+        wordRootCategoryService.delete(ctx, fin.id(), null);
+        assertThat(wordRootCategoryService.list(997L))
                 .extracting(WordRootCategory::code)
                 .doesNotContain("FINANCE");
 
         // Deleting a category still in use (COMMON) must fail
-        long commonId = rootAndClassService.listWordRootCategories(997L).stream()
+        long commonId = wordRootCategoryService.list(997L).stream()
                 .filter(c -> "COMMON".equals(c.code()))
                 .findFirst().orElseThrow().id();
-        assertThatThrownBy(() -> rootAndClassService.deleteWordRootCategory(ctx, commonId))
+        assertThatThrownBy(() -> wordRootCategoryService.delete(ctx, commonId, null))
                 .isInstanceOf(DomainException.class);
     }
 }

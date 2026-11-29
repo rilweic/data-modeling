@@ -10,11 +10,13 @@ import {
   type Classification,
   type CodeSetSummary,
   type DataElementSummary,
+  type TranslationResult,
 } from '../../api/standards'
 import ExcelImportDrawer from '../../components/ExcelImportDrawer.vue'
 import PageHeader from '../../components/PageHeader.vue'
 import SubjectAreaSidebar, { type DomainSelection } from '../../components/SubjectAreaSidebar.vue'
 import SubjectAreaTreeSelect from '../../components/SubjectAreaTreeSelect.vue'
+import WordRootTranslateHelper from '../../components/WordRootTranslateHelper.vue'
 import { usePermissions } from '../../utils/rbac'
 
 const router = useRouter()
@@ -39,6 +41,7 @@ const batchResultDialog = reactive({
   result: null as BatchStandardPublishResult | null,
 })
 const editingId = ref<number | null>(null)
+const translateResult = ref<TranslationResult | null>(null)
 const form = reactive({
   code: '',
   subjectAreaId: null as number | null,
@@ -170,6 +173,7 @@ function openDetail(row: DataElementSummary, tab?: 'overview' | 'versions' | 'im
 
 function openCreate() {
   editingId.value = null
+  translateResult.value = null
   Object.assign(form, {
     code: '',
     subjectAreaId: typeof selectedDomain.value === 'number' ? selectedDomain.value : null,
@@ -192,6 +196,7 @@ async function openEdit(row: DataElementSummary) {
   try {
     const draft = await standardsApi.getDataElementDraft(row.id)
     editingId.value = row.id
+    translateResult.value = null
     Object.assign(form, {
       code: draft.code,
       subjectAreaId: draft.subjectAreaId,
@@ -220,11 +225,13 @@ async function autoTranslate() {
   }
   try {
     const res = await standardsApi.translatePhrase(form.cnName)
-    if (res.enName) form.enName = res.enName
-    if (res.unmatchedSegments.length) {
-      ElMessage.warning(`部分词段未命中词根：${res.unmatchedSegments.join('、')}`)
-    } else if (res.enName) {
-      ElMessage.success(`已翻译为 ${res.enName}`)
+    translateResult.value = res
+    const preferred = res.enFullName || res.enName
+    if (res.unmatchedSegments.length === 0 && preferred) {
+      form.enName = preferred
+      ElMessage.success(`已优先填入英文全称 ${preferred}`)
+    } else {
+      ElMessage.warning(`存在未收录词段（${res.unmatchedSegments.join('、')}），未覆盖英文名`)
     }
   } catch (e: any) {
     ElMessage.error(e.message)
@@ -437,7 +444,7 @@ onMounted(load)
             <el-col :span="12">
               <el-form-item label="中文名" required>
                 <div style="display: flex; gap: 6px; width: 100%">
-                  <el-input v-model="form.cnName" placeholder="如：订单金额" />
+                  <el-input v-model="form.cnName" placeholder="如：订单金额" @input="translateResult = null" />
                   <el-button @click="autoTranslate">翻译</el-button>
                 </div>
               </el-form-item>
@@ -446,6 +453,14 @@ onMounted(load)
               <el-form-item label="标准英文名" required>
                 <el-input v-model="form.enName" placeholder="如：ord_amt" />
               </el-form-item>
+            </el-col>
+            <el-col v-if="translateResult" :span="24">
+              <WordRootTranslateHelper
+                :result="translateResult"
+                :current-en-name="form.enName"
+                @select-en-name="(val) => (form.enName = val)"
+                @retranslate="autoTranslate"
+              />
             </el-col>
             <el-col :span="12">
               <el-form-item label="逻辑类型" required>

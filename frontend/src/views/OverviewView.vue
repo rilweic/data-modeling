@@ -18,6 +18,8 @@ const loading = ref(false)
 
 const stats = reactive({
   wordRoots: 0,
+  draftWordRoots: 0,
+  deprecatedWordRoots: 0,
   dataElements: 0,
   codeSets: 0,
   classifications: 0,
@@ -116,7 +118,9 @@ async function load() {
       publishApi.listAuditReports(),
       governanceApi.listApprovals('PENDING'),
     ])
-    stats.wordRoots = roots.length
+    stats.wordRoots = roots.filter((r) => r.status === 'PUBLISHED').length
+    stats.draftWordRoots = roots.filter((r) => r.status === 'DRAFT').length
+    stats.deprecatedWordRoots = roots.filter((r) => r.status === 'DEPRECATED').length
     stats.dataElements = elList.length
     stats.codeSets = codeSets.length
     stats.classifications = classes.length
@@ -240,8 +244,12 @@ onMounted(load)
           </div>
         </div>
         <div class="asset-item" @click="router.push('/standards/word-roots')">
-          <div class="asset-name">词根库</div>
-          <div class="asset-val">{{ stats.wordRoots }}</div>
+          <div class="asset-name">词根库（已发布）</div>
+          <div class="asset-val">
+            {{ stats.wordRoots }}
+            <span v-if="stats.draftWordRoots > 0" class="asset-note">{{ stats.draftWordRoots }} 个待发布</span>
+            <span v-else-if="stats.deprecatedWordRoots > 0" class="asset-note muted-note">{{ stats.deprecatedWordRoots }} 已废弃</span>
+          </div>
         </div>
         <div class="asset-item" @click="router.push('/standards/code-sets')">
           <div class="asset-name">码表</div>
@@ -444,6 +452,10 @@ onMounted(load)
   font-size: 11px;
   font-weight: 400;
   color: #d48806;
+}
+
+.asset-note.muted-note {
+  color: var(--el-text-color-secondary);
 }
 
 .activity-grid {

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ArrowLeft, Connection, Delete, List, Plus, Promotion, Search, Upload } from '@element-plus/icons-vue'
+import { ArrowLeft, Close, Connection, Delete, Link, List, Plus, Promotion, Search, Upload } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { computed, onMounted, reactive, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
@@ -19,7 +19,13 @@ import {
   type SubjectAreaView,
   type TableRelationView,
 } from '../../api/modeling'
-import { standardsApi, type DataElementSummary, type DataElementVersionSnapshot } from '../../api/standards'
+import {
+  standardsApi,
+  type Classification,
+  type DataElementSummary,
+  type DataElementVersionSnapshot,
+} from '../../api/standards'
+import DataElementPickerDialog from '../../components/DataElementPickerDialog.vue'
 import DomainRelationGraph from '../../components/DomainRelationGraph.vue'
 import ExcelImportDrawer from '../../components/ExcelImportDrawer.vue'
 import MaterializeWizardDialog from '../../components/MaterializeWizardDialog.vue'
@@ -42,10 +48,58 @@ const tables = ref<ModelTableSummary[]>([])
 const relations = ref<TableRelationView[]>([])
 const layers = ref<LayerView[]>([])
 const subjectAreas = ref<SubjectAreaView[]>([])
-const publishedDataElements = ref<DataElementSummary[]>([])
+const allDataElements = ref<DataElementSummary[]>([])
+const classifications = ref<Classification[]>([])
 const dbMappings = ref<DbMappingView[]>([])
 const deployments = ref<EnvDeploymentView[]>([])
 const environments = ref<EnvironmentView[]>([])
+
+const dePicker = reactive({
+  visible: false,
+  targetCol: null as ModelColumnInput | null,
+  targetIndex: -1,
+})
+
+const dataElementMap = computed(() => {
+  const m = new Map<number, DataElementSummary>()
+  for (const de of allDataElements.value) m.set(de.id, de)
+  return m
+})
+
+function getBoundDataElement(col: ModelColumnInput): DataElementSummary | null {
+  if (!col.dataElementId) return null
+  return dataElementMap.value.get(col.dataElementId) ?? null
+}
+
+function hasNewerDeVersion(col: ModelColumnInput): boolean {
+  const de = getBoundDataElement(col)
+  if (!de || de.status === 'DEPRECATED' || !col.dataElementVersion) return false
+  return de.latestVersion > col.dataElementVersion
+}
+
+function openDataElementPicker(col: ModelColumnInput, index: number) {
+  dePicker.targetCol = col
+  dePicker.targetIndex = index
+  dePicker.visible = true
+  standardsApi
+    .listDataElements()
+    .then((list) => {
+      allDataElements.value = list
+    })
+    .catch(() => {
+      // keep existing list if refresh fails
+    })
+}
+
+function onPickDataElement(de: DataElementSummary) {
+  if (!dePicker.targetCol) return
+  bindDataElement(dePicker.targetCol, de.id)
+}
+
+function onUnbindFromPicker() {
+  if (!dePicker.targetCol) return
+  bindDataElement(dePicker.targetCol, null)
+}
 
 const wizardState = reactive({
   visible: false,
@@ -380,11 +434,12 @@ function goBatchMaterialize() {
 async function load() {
   loading.value = true
   try {
-    const [tList, lList, saList, deList, rList, mapList, depList, envList] = await Promise.all([
+    const [tList, lList, saList, deList, classList, rList, mapList, depList, envList] = await Promise.all([
       modelingApi.listTables(),
       modelingApi.listLayers(),
       modelingApi.listSubjectAreas(),
       standardsApi.listDataElements(),
+      standardsApi.listClassifications(),
       modelingApi.listRelations(),
       envApi.listDbMappings(),
       publishApi.listDeployments(),
@@ -393,7 +448,8 @@ async function load() {
     tables.value = tList
     layers.value = lList
     subjectAreas.value = saList
-    publishedDataElements.value = deList.filter((d) => d.latestVersion > 0)
+    allDataElements.value = deList
+    classifications.value = classList
     relations.value = rList
     dbMappings.value = mapList
     deployments.value = depList
@@ -1015,34 +1071,94 @@ onMounted(load)
         </template>
       </el-table-column>
 
-      <el-table-column label="绑定数据元与继承状态" width="220">
-        <template #default="{ row }">
+      <el-table-column label="绑定数据元与继承状态" width="256">
+        <template #default="{ row, $index }">
           <div class="de-cell">
-            <el-select
-              :model-value="row.dataElementId"
-              clearable
-              filterable
-              size="small"
-              placeholder="选择数据元（可选）"
-              style="width: 100%"
-              @change="(val: number | null) => bindDataElement(row, val)"
+            <button
+              v-if="!row.dataElementId"
+              type="button"
+              class="de-pick-empty"
+              @click="openDataElementPicker(row, $index)"
             >
-              <el-option
-                v-for="de in publishedDataElements"
-                :key="de.id"
-                :label="`${de.cnName} (v${de.latestVersion})`"
-                :value="de.id"
-              />
-            </el-select>
-            <div v-if="row.dataElementId" class="de-badge-row">
-              <el-tag v-if="isNarrowedConflict(row)" type="danger" size="small" effect="light">
-                小于标准长度 · 禁止缩窄
-              </el-tag>
-              <el-tag v-else-if="isWidenedOverride(row)" type="warning" size="small" effect="light">
-                {{ row.overrideReason?.trim() ? `已豁免覆盖 v${row.dataElementVersion}` : '已放宽 · 展开填豁免原因' }}
-              </el-tag>
-              <span v-else class="inherit-text">继承自数据元 v{{ row.dataElementVersion }}</span>
-            </div>
+              <el-icon><Search /></el-icon>
+              <span>选择数据元</span>
+            </button>
+            <template v-else>
+              <div
+                class="de-bound-card"
+                role="button"
+                tabindex="0"
+                title="点击打开数据元选择页面更换绑定"
+                @click="openDataElementPicker(row, $index)"
+                @keydown.enter.prevent="openDataElementPicker(row, $index)"
+              >
+                <div class="de-bound-main">
+                  <el-icon class="de-bound-ico"><Link /></el-icon>
+                  <span
+                    class="de-bound-name"
+                    :title="
+                      getBoundDataElement(row)
+                        ? `${getBoundDataElement(row)!.cnName} (${getBoundDataElement(row)!.code})`
+                        : `#${row.dataElementId}`
+                    "
+                  >
+                    {{ getBoundDataElement(row)?.cnName || `#${row.dataElementId}` }}
+                  </span>
+                  <span class="de-ver-pill">v{{ row.dataElementVersion }}</span>
+                </div>
+                <div class="de-bound-actions" @click.stop>
+                  <el-button
+                    link
+                    type="primary"
+                    size="small"
+                    class="de-action-btn"
+                    @click="openDataElementPicker(row, $index)"
+                  >
+                    更换
+                  </el-button>
+                  <el-tooltip content="解除数据元绑定" placement="top">
+                    <button
+                      type="button"
+                      class="de-clear-btn"
+                      aria-label="解除数据元绑定"
+                      @click="bindDataElement(row, null)"
+                    >
+                      <el-icon><Close /></el-icon>
+                    </button>
+                  </el-tooltip>
+                </div>
+              </div>
+              <div class="de-badge-row">
+                <el-tag v-if="isNarrowedConflict(row)" type="danger" size="small" effect="light">
+                  小于标准长度 · 禁止缩窄
+                </el-tag>
+                <el-tag v-else-if="isWidenedOverride(row)" type="warning" size="small" effect="light">
+                  {{ row.overrideReason?.trim() ? `已豁免覆盖 v${row.dataElementVersion}` : '已放宽 · 展开填豁免原因' }}
+                </el-tag>
+                <span v-else class="inherit-text">继承自数据元 v{{ row.dataElementVersion }}</span>
+                <el-tag
+                  v-if="getBoundDataElement(row)?.status === 'DEPRECATED'"
+                  type="warning"
+                  size="small"
+                  effect="plain"
+                >
+                  已废弃
+                </el-tag>
+                <el-tooltip
+                  v-else-if="hasNewerDeVersion(row)"
+                  :content="`点击同步至数据元最新版本 v${getBoundDataElement(row)!.latestVersion}`"
+                  placement="top"
+                >
+                  <button
+                    type="button"
+                    class="de-upgrade-pill"
+                    @click="bindDataElement(row, row.dataElementId)"
+                  >
+                    升级 v{{ getBoundDataElement(row)!.latestVersion }}
+                  </button>
+                </el-tooltip>
+              </div>
+            </template>
           </div>
         </template>
       </el-table-column>
@@ -1179,6 +1295,27 @@ onMounted(load)
         </template>
       </el-table-column>
     </el-table>
+
+    <DataElementPickerDialog
+      v-model="dePicker.visible"
+      :data-elements="allDataElements"
+      :subject-areas="subjectAreas"
+      :classifications="classifications"
+      :current-data-element-id="dePicker.targetCol?.dataElementId ?? null"
+      :current-data-element-version="dePicker.targetCol?.dataElementVersion ?? null"
+      :preferred-subject-area-id="form.subjectAreaId"
+      :column-hint="
+        dePicker.targetCol
+          ? {
+              colName: dePicker.targetCol.colName,
+              cnName: dePicker.targetCol.cnName,
+              index: dePicker.targetIndex,
+            }
+          : null
+      "
+      @select="onPickDataElement"
+      @unbind="onUnbindFromPicker"
+    />
   </el-card>
 
   <el-card v-else shadow="never">
@@ -1372,18 +1509,147 @@ onMounted(load)
 .de-cell {
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 5px;
+}
+
+.de-pick-empty {
+  width: 100%;
+  height: 28px;
+  padding: 0 10px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  border-radius: 5px;
+  border: 1px dashed #cbd5e1;
+  background: #f8fafc;
+  color: #64748b;
+  font-size: 12px;
+  cursor: pointer;
+  transition: all 0.15s;
+}
+
+.de-pick-empty:hover {
+  border-color: #1677ff;
+  background: #f0f7ff;
+  color: #1677ff;
+}
+
+.de-bound-card {
+  width: 100%;
+  min-height: 28px;
+  padding: 3px 6px 3px 8px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  border-radius: 5px;
+  border: 1px solid #d6e4ff;
+  background: #f5f9ff;
+  cursor: pointer;
+  transition: border-color 0.15s, background 0.15s;
+  box-sizing: border-box;
+}
+
+.de-bound-card:hover {
+  border-color: #1677ff;
+  background: #eaf3ff;
+}
+
+.de-bound-main {
+  min-width: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.de-bound-ico {
+  flex: none;
+  font-size: 13px;
+  color: #1677ff;
+}
+
+.de-bound-name {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--el-text-color-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.de-ver-pill {
+  flex: none;
+  padding: 0 5px;
+  line-height: 16px;
+  border-radius: 9px;
+  background: #dbeafe;
+  color: #1d4ed8;
+  font-size: 10px;
+  font-weight: 600;
+}
+
+.de-bound-actions {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.de-action-btn {
+  padding: 0 3px;
+  height: 20px;
+  font-size: 11px;
+}
+
+.de-clear-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  background: transparent;
+  color: #94a3b8;
+  cursor: pointer;
+  transition: background 0.15s, color 0.15s;
+}
+
+.de-clear-btn:hover {
+  background: #fee2e2;
+  color: #dc2626;
 }
 
 .de-badge-row {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
+  flex-wrap: wrap;
 }
 
 .inherit-text {
   font-size: 11px;
   color: #1677ff;
+}
+
+.de-upgrade-pill {
+  padding: 0 5px;
+  line-height: 16px;
+  border-radius: 4px;
+  border: 1px solid #91caff;
+  background: #e6f4ff;
+  color: #0958d9;
+  font-size: 10px;
+  cursor: pointer;
+  transition: all 0.15s;
+}
+
+.de-upgrade-pill:hover {
+  background: #1677ff;
+  border-color: #1677ff;
+  color: #ffffff;
 }
 
 .type-group {

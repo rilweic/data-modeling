@@ -8,6 +8,10 @@
         SELECT e.id, e.tenant_id, e.subject_area_id, e.code, e.cn_name, e.en_name,
                e.latest_version, e.current_classification_id, e.status,
                d.lock_version AS draft_lock_version,
+               COALESCE(v.logical_type, d.logical_type) AS logical_type,
+               CASE WHEN v.id IS NOT NULL THEN v.length_val ELSE d.length_val END AS length_val,
+               CASE WHEN v.id IS NOT NULL THEN v.scale_val ELSE d.scale_val END AS scale_val,
+               CASE WHEN v.id IS NOT NULL THEN v.nullable_default ELSE d.nullable_default END AS nullable_default,
                CASE
                  WHEN e.latest_version = 0 THEN 1
                  WHEN d.id IS NULL THEN 0

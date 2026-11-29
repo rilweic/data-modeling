@@ -21,6 +21,7 @@ import com.datamodeling.standards.model.entity.StdDataElementDraftEntity;
 import com.datamodeling.standards.model.entity.StdDataElementEntity;
 import com.datamodeling.standards.model.entity.StdDataElementVersionEntity;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.dao.DuplicateKeyException;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -98,7 +99,11 @@ public class DataElementService {
                         r.getStatus(),
                         r.getDraftLockVersion() != null,
                         r.getDraftLockVersion(),
-                        r.getDraftModified() != null && r.getDraftModified() == 1
+                        r.getDraftModified() != null && r.getDraftModified() == 1,
+                        r.getLogicalType(),
+                        r.getLengthVal(),
+                        r.getScaleVal(),
+                        r.getNullableDefault()
                 ))
                 .toList();
     }
@@ -141,41 +146,50 @@ public class DataElementService {
 
     @Transactional
     public DataElementDraftView createDataElement(RequestContext ctx, String code, DataElementDraftCommand cmd) {
+        String cleanCode = code.trim();
+        String cleanCnName = cmd.cnName().trim();
+        String cleanEnName = cmd.enName().trim().toLowerCase(Locale.ROOT);
+        ensureDataElementUnique(ctx.tenantId(), null, cleanCode, cleanCnName, cleanEnName);
+
         StdDataElementEntity de = new StdDataElementEntity();
         de.setTenantId(ctx.tenantId());
         de.setSubjectAreaId(cmd.subjectAreaId());
-        de.setCode(code.trim());
-        de.setCnName(cmd.cnName().trim());
-        de.setEnName(cmd.enName().trim().toLowerCase(Locale.ROOT));
+        de.setCode(cleanCode);
+        de.setCnName(cleanCnName);
+        de.setEnName(cleanEnName);
         de.setLatestVersion(0);
         de.setCurrentClassificationId(cmd.classificationId());
         de.setStatus("ACTIVE");
         de.setCreatedBy(ctx.actorId());
         de.setUpdatedBy(ctx.actorId());
-        dataElementMapper.insert(de);
+        try {
+            dataElementMapper.insert(de);
 
-        long deId = de.getId();
-        StdDataElementDraftEntity draft = new StdDataElementDraftEntity();
-        draft.setTenantId(ctx.tenantId());
-        draft.setDataElementId(deId);
-        draft.setSubjectAreaId(cmd.subjectAreaId());
-        draft.setCnName(cmd.cnName().trim());
-        draft.setEnName(cmd.enName().trim().toLowerCase(Locale.ROOT));
-        draft.setLogicalType(cmd.logicalType().trim().toUpperCase(Locale.ROOT));
-        draft.setLengthVal(cmd.lengthVal());
-        draft.setScaleVal(cmd.scaleVal());
-        draft.setNullableDefault(cmd.nullableDefault());
-        draft.setDefaultValue(cmd.defaultValue());
-        draft.setCodeSetId(cmd.codeSetId());
-        draft.setCodeSetVersion(cmd.codeSetVersion());
-        draft.setClassificationId(cmd.classificationId());
-        draft.setChangeSummary(cmd.changeSummary());
-        draft.setLockVersion(1);
-        draft.setCreatedBy(ctx.actorId());
-        draft.setUpdatedBy(ctx.actorId());
-        dataElementDraftMapper.insert(draft);
+            long deId = de.getId();
+            StdDataElementDraftEntity draft = new StdDataElementDraftEntity();
+            draft.setTenantId(ctx.tenantId());
+            draft.setDataElementId(deId);
+            draft.setSubjectAreaId(cmd.subjectAreaId());
+            draft.setCnName(cleanCnName);
+            draft.setEnName(cleanEnName);
+            draft.setLogicalType(cmd.logicalType().trim().toUpperCase(Locale.ROOT));
+            draft.setLengthVal(cmd.lengthVal());
+            draft.setScaleVal(cmd.scaleVal());
+            draft.setNullableDefault(cmd.nullableDefault());
+            draft.setDefaultValue(cmd.defaultValue());
+            draft.setCodeSetId(cmd.codeSetId());
+            draft.setCodeSetVersion(cmd.codeSetVersion());
+            draft.setClassificationId(cmd.classificationId());
+            draft.setChangeSummary(cmd.changeSummary());
+            draft.setLockVersion(1);
+            draft.setCreatedBy(ctx.actorId());
+            draft.setUpdatedBy(ctx.actorId());
+            dataElementDraftMapper.insert(draft);
 
-        return getDraft(ctx.tenantId(), deId);
+            return getDraft(ctx.tenantId(), deId);
+        } catch (DuplicateKeyException ex) {
+            throw translateDataElementDuplicate(ex, cleanCode, cleanCnName, cleanEnName);
+        }
     }
 
     public DataElementDraftView getDraft(long tenantId, long dataElementId) {
@@ -202,13 +216,21 @@ public class DataElementService {
         if ("DEPRECATED".equalsIgnoreCase(header.getStatus())) {
             throw new DomainException(HttpStatus.CONFLICT, "数据元 #" + dataElementId + " 已废弃，禁止修改草稿");
         }
-        int updated = dataElementDraftMapper.updateDraftOptimistic(
-                ctx.tenantId(), dataElementId, cmd.subjectAreaId(),
-                cmd.cnName().trim(), cmd.enName().trim().toLowerCase(Locale.ROOT),
-                cmd.logicalType().trim().toUpperCase(Locale.ROOT),
-                cmd.lengthVal(), cmd.scaleVal(), cmd.nullableDefault(), cmd.defaultValue(),
-                cmd.codeSetId(), cmd.codeSetVersion(), cmd.classificationId(),
-                cmd.changeSummary(), ctx.actorId(), expectedLockVersion);
+        String cleanCnName = cmd.cnName().trim();
+        String cleanEnName = cmd.enName().trim().toLowerCase(Locale.ROOT);
+        ensureDataElementUnique(ctx.tenantId(), dataElementId, null, cleanCnName, cleanEnName);
+        int updated;
+        try {
+            updated = dataElementDraftMapper.updateDraftOptimistic(
+                    ctx.tenantId(), dataElementId, cmd.subjectAreaId(),
+                    cleanCnName, cleanEnName,
+                    cmd.logicalType().trim().toUpperCase(Locale.ROOT),
+                    cmd.lengthVal(), cmd.scaleVal(), cmd.nullableDefault(), cmd.defaultValue(),
+                    cmd.codeSetId(), cmd.codeSetVersion(), cmd.classificationId(),
+                    cmd.changeSummary(), ctx.actorId(), expectedLockVersion);
+        } catch (DuplicateKeyException ex) {
+            throw translateDataElementDuplicate(ex, null, cleanCnName, cleanEnName);
+        }
         if (updated == 0) {
             throw new DomainException(HttpStatus.CONFLICT, "DataElement draft was modified concurrently or does not exist");
         }
@@ -304,15 +326,20 @@ public class DataElementService {
         dataElementVersionMapper.insert(ver);
 
         // Update header latest pointers & current effective classification (explicit .set to allow nullable clears)
-        dataElementMapper.update(null, Wrappers.<StdDataElementEntity>lambdaUpdate()
-                .set(StdDataElementEntity::getSubjectAreaId, draft.subjectAreaId())
-                .set(StdDataElementEntity::getCnName, draft.cnName())
-                .set(StdDataElementEntity::getEnName, draft.enName())
-                .set(StdDataElementEntity::getLatestVersion, nextVer)
-                .set(StdDataElementEntity::getCurrentClassificationId, draft.classificationId())
-                .set(StdDataElementEntity::getUpdatedBy, ctx.actorId())
-                .eq(StdDataElementEntity::getTenantId, ctx.tenantId())
-                .eq(StdDataElementEntity::getId, dataElementId));
+        ensureDataElementUnique(ctx.tenantId(), dataElementId, null, draft.cnName(), draft.enName());
+        try {
+            dataElementMapper.update(null, Wrappers.<StdDataElementEntity>lambdaUpdate()
+                    .set(StdDataElementEntity::getSubjectAreaId, draft.subjectAreaId())
+                    .set(StdDataElementEntity::getCnName, draft.cnName())
+                    .set(StdDataElementEntity::getEnName, draft.enName())
+                    .set(StdDataElementEntity::getLatestVersion, nextVer)
+                    .set(StdDataElementEntity::getCurrentClassificationId, draft.classificationId())
+                    .set(StdDataElementEntity::getUpdatedBy, ctx.actorId())
+                    .eq(StdDataElementEntity::getTenantId, ctx.tenantId())
+                    .eq(StdDataElementEntity::getId, dataElementId));
+        } catch (DuplicateKeyException ex) {
+            throw translateDataElementDuplicate(ex, null, draft.cnName(), draft.enName());
+        }
 
         DataElementVersionSnapshot snapshot = getVersion(ctx.tenantId(), dataElementId, nextVer);
         auditWriter.recordAudit(ctx.tenantId(), null, ctx.actorId(), "PUBLISH_DATA_ELEMENT", "DATA_ELEMENT",
@@ -382,5 +409,71 @@ public class DataElementService {
                 throw new DomainException(HttpStatus.BAD_REQUEST, "引用的主题域不存在或不属于当前租户");
             }
         }
+    }
+
+    private void ensureDataElementUnique(long tenantId, Long excludeId, String code, String cnName, String enName) {
+        var headerQw = Wrappers.<StdDataElementEntity>lambdaQuery()
+                .select(StdDataElementEntity::getId, StdDataElementEntity::getCode,
+                        StdDataElementEntity::getCnName, StdDataElementEntity::getEnName)
+                .eq(StdDataElementEntity::getTenantId, tenantId)
+                .and(w -> {
+                    w.eq(StdDataElementEntity::getCnName, cnName)
+                            .or().eq(StdDataElementEntity::getEnName, enName);
+                    if (code != null && !code.isBlank()) {
+                        w.or().eq(StdDataElementEntity::getCode, code);
+                    }
+                });
+        if (excludeId != null) {
+            headerQw.ne(StdDataElementEntity::getId, excludeId);
+        }
+        for (StdDataElementEntity h : dataElementMapper.selectList(headerQw)) {
+            if (code != null && code.equalsIgnoreCase(h.getCode())) {
+                throw new DomainException(HttpStatus.CONFLICT, "标准编码已存在：" + code);
+            }
+            if (cnName.equalsIgnoreCase(h.getCnName())) {
+                throw new DomainException(HttpStatus.CONFLICT, "中文名「" + cnName + "」已被数据元 " + h.getCode() + " 使用");
+            }
+            if (enName.equalsIgnoreCase(h.getEnName())) {
+                throw new DomainException(HttpStatus.CONFLICT, "标准英文名「" + enName + "」已被数据元 " + h.getCode() + " 使用");
+            }
+        }
+
+        var draftQw = Wrappers.<StdDataElementDraftEntity>lambdaQuery()
+                .select(StdDataElementDraftEntity::getDataElementId,
+                        StdDataElementDraftEntity::getCnName, StdDataElementDraftEntity::getEnName)
+                .eq(StdDataElementDraftEntity::getTenantId, tenantId)
+                .and(w -> w.eq(StdDataElementDraftEntity::getCnName, cnName)
+                        .or().eq(StdDataElementDraftEntity::getEnName, enName));
+        if (excludeId != null) {
+            draftQw.ne(StdDataElementDraftEntity::getDataElementId, excludeId);
+        }
+        for (StdDataElementDraftEntity d : dataElementDraftMapper.selectList(draftQw)) {
+            StdDataElementEntity owner = dataElementMapper.selectOne(Wrappers.<StdDataElementEntity>lambdaQuery()
+                    .select(StdDataElementEntity::getCode)
+                    .eq(StdDataElementEntity::getTenantId, tenantId)
+                    .eq(StdDataElementEntity::getId, d.getDataElementId())
+                    .last("LIMIT 1"));
+            String ownerLabel = owner != null ? owner.getCode() : ("#" + d.getDataElementId());
+            if (cnName.equalsIgnoreCase(d.getCnName())) {
+                throw new DomainException(HttpStatus.CONFLICT, "中文名「" + cnName + "」已被数据元 " + ownerLabel + "（草稿）使用");
+            }
+            if (enName.equalsIgnoreCase(d.getEnName())) {
+                throw new DomainException(HttpStatus.CONFLICT, "标准英文名「" + enName + "」已被数据元 " + ownerLabel + "（草稿）使用");
+            }
+        }
+    }
+
+    private static DomainException translateDataElementDuplicate(DuplicateKeyException ex, String code, String cnName, String enName) {
+        String msg = ex.getMessage() != null ? ex.getMessage() : "";
+        if (msg.contains("uk_data_element_cn") || msg.contains("uk_de_draft_cn")) {
+            return new DomainException(HttpStatus.CONFLICT, "中文名在当前租户内已存在：" + cnName);
+        }
+        if (msg.contains("uk_data_element_en") || msg.contains("uk_de_draft_en")) {
+            return new DomainException(HttpStatus.CONFLICT, "标准英文名在当前租户内已存在：" + enName);
+        }
+        if (msg.contains("uk_data_element") && code != null) {
+            return new DomainException(HttpStatus.CONFLICT, "标准编码在当前租户内已存在：" + code);
+        }
+        return new DomainException(HttpStatus.CONFLICT, "数据元编码、中文名或标准英文名在当前租户内已存在");
     }
 }
